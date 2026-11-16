@@ -63,7 +63,7 @@ func TestAThreadsPostOpensFromItsPageAsALinkOpensIt(t *testing.T) {
 	// Its replies come as the feed's posts' do, from its page, with the
 	// session's tokens: the home page's, not the post page's.
 	h.answers(tReplies("", false, tPost("701", "sam.climbs", 19, "a reply")))
-	cs, _, err := h.b.LoadComments(context.Background(), p.ID, 0, false)
+	cs, _, err := h.b.LoadComments(context.Background(), p.ID, 0, false, backend.Box{})
 	if err != nil || len(cs) != 1 || cs[0].Text != "a reply" {
 		t.Fatalf("replies %+v %v", cs, err)
 	}
@@ -88,7 +88,7 @@ func TestAThreadsPostsPageLeavesTheSessionOnTheHomePage(t *testing.T) {
 	reply := tReplies("", false, tPost("701", "sam.climbs", 19, "a reply"))
 	h.answers(tFeed("", false, tThread("", tPost("101", "maya.lens", 19, "a post"))), reply, reply)
 	posts, _ := h.feed(false, "")
-	if _, _, err := h.b.LoadComments(ctx, posts[0].ID, 0, false); err != nil {
+	if _, _, err := h.b.LoadComments(ctx, posts[0].ID, 0, false, backend.Box{}); err != nil {
 		t.Fatal(err)
 	}
 	before := h.site.lastForm()
@@ -101,7 +101,7 @@ func TestAThreadsPostsPageLeavesTheSessionOnTheHomePage(t *testing.T) {
 	if err != nil || p.ID != posts[0].ID {
 		t.Fatalf("LoadPost: %+v %v", p, err)
 	}
-	if _, _, err := h.b.LoadComments(ctx, p.ID, 0, false); err != nil {
+	if _, _, err := h.b.LoadComments(ctx, p.ID, 0, false, backend.Box{}); err != nil {
 		t.Fatal(err)
 	}
 	after := h.site.lastForm()
@@ -140,7 +140,7 @@ func TestReadingTheRepliesQueryAgainLeavesTheSessionOnTheHomePage(t *testing.T) 
 	h.site.graphql = func(url.Values) string {
 		return `{"errors":[{"message":"A server error missing_required_variable_value occured.","code":1675012}]}`
 	}
-	if _, _, err := h.b.LoadComments(context.Background(), posts[0].ID, 0, false); err != errThreadsQueryChanged {
+	if _, _, err := h.b.LoadComments(context.Background(), posts[0].ID, 0, false, backend.Box{}); err != errThreadsQueryChanged {
 		t.Fatalf("got %v", err)
 	}
 	// The post's page was read for its scripts, as a navigation from home...

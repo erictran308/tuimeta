@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::feed;
+use crate::feed::{self, Item};
 use crate::messages;
 use crate::meta::CommentInfo;
 use crate::text;
@@ -40,6 +40,8 @@ pub struct Comment {
     pub reply_to: Option<i64>,
     /// What a Threads reply holds besides its text, as a label ("Photo").
     pub attachment: Option<&'static str>,
+    /// A Threads reply's photos and videos, drawn under its text.
+    pub media: Vec<Item>,
 }
 
 impl Comment {
@@ -72,6 +74,12 @@ impl From<&CommentInfo> for Comment {
             replies: comment.replies.max(0),
             reply_to: comment.reply_to,
             attachment: comment.attachment.as_deref().and_then(attachment),
+            media: comment
+                .media
+                .iter()
+                .filter_map(feed::item)
+                .take(feed::MAX_ITEMS)
+                .collect(),
         }
     }
 }
@@ -104,8 +112,8 @@ pub struct Comments {
     pub post_id: i64,
     /// Whose post it is, for the pane's title.
     pub author: String,
-    /// What the pane calls them: comments, or Threads' replies.
-    pub what: &'static str,
+    /// Threads' replies rather than comments: what they're called.
+    replies: bool,
     /// Top comments in order, each followed by its replies when shown.
     pub rows: Vec<Comment>,
     ids: HashSet<i64>,
@@ -124,6 +132,8 @@ pub struct Comments {
     pub open: HashMap<i64, bool>,
     /// Why the last load failed.
     pub error: Option<String>,
+    /// Which photo or video of a comment's `[` / `]` went to, by its id.
+    shown: HashMap<i64, usize>,
 }
 
 impl Comments {
@@ -131,7 +141,7 @@ impl Comments {
         Self {
             post_id,
             author: author.to_string(),
-            what: "Comments",
+            replies: false,
             rows: Vec::new(),
             ids: HashSet::new(),
             selected: 0,
@@ -141,6 +151,7 @@ impl Comments {
             has_more: true,
             open: HashMap::new(),
             error: None,
+            shown: HashMap::new(),
         }
     }
 
@@ -211,6 +222,14 @@ impl Comments {
                 ..Comment::from(c)
             })
             .collect();
+        // Replies that go in above the cursor (it moved on while they
+        // loaded) keep it on its comment, and the view where it was.
+        if at <= self.selected && !self.rows.is_empty() {
+            self.selected += new.len();
+            if at <= self.top {
+                self.top += new.len();
+            }
+        }
         self.rows.splice(at..at, new);
         match replies_of {
             None => self.has_more = more,
@@ -231,6 +250,110 @@ impl Comments {
 
     pub fn selected_comment(&self) -> Option<&Comment> {
         self.rows.get(self.selected)
+    }
+
+    /// Threads' replies to a post, rather than comments: what the pane and
+    /// what it says call them.
+    pub fn of_replies(self) -> Self {
+        Self {
+            replies: true,
+            ..self
+        }
+    }
+
+    /// What the pane calls them: comments, or Threads' replies.
+    pub fn what(&self) -> &'static str {
+        match self.replies {
+            true => "Replies",
+            false => "Comments",
+        }
+    }
+
+    /// What one of them is called: a comment, or a Threads reply.
+    pub fn one(&self) -> &'static str {
+        match self.replies {
+            true => "reply",
+            false => "comment",
+        }
+    }
+
+    /// What a menu calls one's text.
+    pub fn text_label(&self) -> &'static str {
+        match self.replies {
+            true => "The reply's text",
+            false => "The comment's text",
+        }
+    }
+
+    /// Which of `comment`'s photos and videos shows: the first, or the one
+    /// `[` / `]` went to.
+    pub fn shown_index(&self, comment: &Comment) -> usize {
+        let last = comment.media.len().saturating_sub(1);
+        self.shown.get(&comment.id).copied().unwrap_or(0).min(last)
+    }
+
+    /// The selected comment's photo or video that shows.
+    pub fn shown_item(&self) -> Option<&Item> {
+        let comment = self.selected_comment()?;
+        comment.media.get(self.shown_index(comment))
+    }
+
+    /// `[` / `]`: the selected comment's photo or video before or after the
+    /// one shown. False when there's none that way.
+    pub fn step_item(&mut self, step: isize) -> bool {
+        let Some(comment) = self.rows.get(self.selected) else {
+            return false;
+        };
+        let next = self
+            .shown_index(comment)
+            .checked_add_signed(step)
+            .filter(|&n| n < comment.media.len());
+        if let Some(n) = next {
+            self.shown.insert(comment.id, n);
+        }
+        next.is_some()
+    }
+
+    /// `h` / `l` in the viewer over a photo of comment `comment_id`, of file
+    /// `file_id`: the comment's photo before or after it (`newer`), which
+    /// then shows in the pane too. `None` if that comment here has no such
+    /// photo; `Some(None)` past its first or last.
+    pub fn next_photo(
+        &mut self,
+        comment_id: i64,
+        file_id: i32,
+        newer: bool,
+    ) -> Option<Option<Item>> {
+        let is_photo = |item: &Item| !item.video && item.file.is_some();
+        let comment = self.rows.iter().find(|c| c.id == comment_id)?;
+        let at = comment
+            .media
+            .iter()
+            .position(|it| is_photo(it) && it.file.as_ref().is_some_and(|f| f.id == file_id))?;
+        let next = match newer {
+            true => (at + 1..comment.media.len()).find(|&i| is_photo(&comment.media[i])),
+            false => (0..at).rev().find(|&i| is_photo(&comment.media[i])),
+        };
+        Some(next.map(|i| {
+            self.shown.insert(comment.id, i);
+            comment.media[i].clone()
+        }))
+    }
+
+    /// What Enter does about the selected comment's replies, as its menu
+    /// says it: show them ("View 3 replies") or hide them, or, on a reply
+    /// whose comment has more, show more. `None` with nothing to do.
+    pub fn replies_action(&self) -> Option<String> {
+        let comment = self.selected_comment()?;
+        match comment.reply_to {
+            Some(parent) => {
+                (self.open.get(&parent) == Some(&true)).then(|| "View more replies".into())
+            }
+            None if self.open.contains_key(&comment.id) => Some("Hide replies".into()),
+            None if comment.replies == 1 => Some("View 1 reply".into()),
+            None if comment.replies > 1 => Some(format!("View {} replies", comment.replies)),
+            None => None,
+        }
     }
 
     /// Enter on the selected comment: its replies shown, or hidden again.
@@ -277,6 +400,7 @@ impl Comments {
             .collect();
         for id in &gone {
             self.ids.remove(id);
+            self.shown.remove(id);
         }
         let before = self.rows[..self.selected.min(self.rows.len())]
             .iter()
@@ -401,6 +525,54 @@ mod tests {
         assert_eq!(comments.selected, 1);
         // Shown again, they're asked for again.
         assert_eq!(comments.enter(), Replies::Load { of: 2, more: false });
+    }
+
+    #[test]
+    fn replies_that_come_in_above_the_cursor_keep_it_on_its_comment() {
+        let mut comments = Comments::new(5, "alice");
+        let first = comments.start_load(None, false).unwrap();
+        let mut top = page(1..=3);
+        top[0] = comment(1, serde_json::json!({"replies": 2}));
+        comments.on_page(first, Ok((top, false)));
+        assert_eq!(comments.enter(), Replies::Load { of: 1, more: false });
+        let load = comments.start_load(Some(1), false).unwrap();
+        // On to comment 3 while they load, the view scrolled down to it.
+        comments.move_cursor(2);
+        comments.top = 1;
+        comments.on_page(load, Ok((page(11..=12), false)));
+        assert_eq!(shown(&comments), [1, 11, 12, 2, 3]);
+        assert_eq!(comments.selected_comment().unwrap().id, 3);
+        assert_eq!(comments.rows[comments.top].id, 2, "the view stays put");
+    }
+
+    #[test]
+    fn a_replys_photos_go_one_by_one_with_brackets_and_in_the_viewer() {
+        let mut comments = Comments::new(5, "alice");
+        let first = comments.start_load(None, false).unwrap();
+        let item = |kind: &str, file: i32| serde_json::json!({"kind": kind, "file_id": file});
+        let media = serde_json::json!([item("photo", 1), item("video", 2), item("photo", 3)]);
+        let mut top = page(7..=8);
+        top[0] = comment(
+            7,
+            serde_json::json!({"media": media, "attachment": "carousel"}),
+        );
+        comments.on_page(first, Ok((top, false)));
+        let file = |c: &Comments| c.shown_item().and_then(|i| i.file.as_ref()).map(|f| f.id);
+        assert_eq!(file(&comments), Some(1));
+        assert!(!comments.step_item(-1), "nothing before the first");
+        assert!(comments.step_item(1));
+        assert_eq!(file(&comments), Some(2));
+        // The viewer goes past the video, to the reply's next photo, and
+        // the pane shows it too.
+        let next = comments.next_photo(7, 1, true).expect("a reply's photo");
+        assert_eq!(next.and_then(|i| i.file).map(|f| f.id), Some(3));
+        assert_eq!(file(&comments), Some(3));
+        assert!(matches!(comments.next_photo(7, 3, true), Some(None)));
+        assert!(comments.next_photo(7, 99, true).is_none(), "not its photo");
+        assert!(comments.next_photo(8, 1, true).is_none(), "another's");
+        // Another comment has none.
+        comments.move_cursor(1);
+        assert!(comments.shown_item().is_none() && !comments.step_item(1));
     }
 
     #[test]

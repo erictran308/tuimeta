@@ -661,8 +661,9 @@ as Instagram's), a quote of the post before it, a link with its card, a
 repost (`context` "… reposted"), a "First thread" line, and a thread of
 three posts (the later two `continues`). Every post has its likes, replies,
 reposts and shares; its replies come as Instagram's comments do, some with
-an `attachment` (a photo, a video, a carousel), and every third reply to a
-reply-bearing one has two replies of its own.
+an `attachment` (a photo, a video, a carousel) and its `media`, files to
+download as the feed's are, and every third reply to a reply-bearing one
+has two replies of its own.
 
 Logging in takes any cookies with the required names (`c_user=1; xs=2;
 datr=3`, or `sessionid`, `ds_user_id` and `csrftoken` for Instagram and

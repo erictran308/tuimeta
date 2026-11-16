@@ -29,12 +29,12 @@ func feedLimit(n int) int {
 // at a time, some loads apart.
 const MaxFeedViews = 200
 
-// MaxBoxSide is the most a side of load_feed's box counts as, in pixels:
-// past any screen's width.
+// MaxBoxSide is the most a side of load_feed's (or load_comments') box
+// counts as, in pixels: past any screen's width.
 const MaxBoxSide = 8192
 
-// feedBox is load_feed's width and height as a box; none unless both are
-// above 0.
+// feedBox is load_feed's (or load_comments') width and height as a box;
+// none unless both are above 0.
 func feedBox(width, height int) backend.Box {
 	if width <= 0 || height <= 0 {
 		return backend.Box{}
@@ -326,6 +326,8 @@ func (s *Server) loadComments(c *call) (any, error) {
 		PostID    int64 `json:"post_id"`
 		RepliesOf int64 `json:"replies_of"`
 		More      bool  `json:"more"`
+		Width     int   `json:"width"`
+		Height    int   `json:"height"`
 	}](c.params)
 	if err != nil {
 		return nil, err
@@ -348,7 +350,7 @@ func (s *Server) loadComments(c *call) (any, error) {
 	if err := s.ready(n); err != nil {
 		return nil, err
 	}
-	comments, more, err := cm.LoadComments(c.ctx, p.PostID, p.RepliesOf, p.More)
+	comments, more, err := cm.LoadComments(c.ctx, p.PostID, p.RepliesOf, p.More, feedBox(p.Width, p.Height))
 	if err != nil {
 		return nil, err
 	}

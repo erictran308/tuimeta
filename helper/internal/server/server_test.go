@@ -242,8 +242,8 @@ func TestTheFirstLineIsHello(t *testing.T) {
 	if first.Seq != 0 || first.Event != "hello" {
 		t.Fatalf("first line = %s", first.Raw)
 	}
-	// Version 9: load_feed's views, what Threads' For you is told was in view.
-	if v := wiretest.Field[int](t, first, "version"); v != 9 || proto.Version != 9 {
+	// Version 10: a Threads reply's media, and load_comments' box.
+	if v := wiretest.Field[int](t, first, "version"); v != 10 || proto.Version != 10 {
 		t.Errorf("version = %d", v)
 	}
 	nets := wiretest.Field[[]string](t, first, "networks")

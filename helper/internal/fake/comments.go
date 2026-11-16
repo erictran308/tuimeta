@@ -4,6 +4,7 @@ package fake
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -44,7 +45,7 @@ var replyTexts = []string{"Right?!", "Agreed", "@sam.climbs you need to see this
 // LoadComments gives a post's comments CommentPage at a time, or a
 // comment's replies ReplyPage at a time; only Instagram and Threads have
 // them. On Threads a reply can have replies too.
-func (f *Fake) LoadComments(ctx context.Context, postID, repliesOf int64, more bool) ([]proto.Comment, bool, error) {
+func (f *Fake) LoadComments(ctx context.Context, postID, repliesOf int64, more bool, _ backend.Box) ([]proto.Comment, bool, error) {
 	if f.net != proto.Instagram && f.net != proto.Threads {
 		return nil, false, proto.Err(proto.Unsupported, f.net.Title()+"'s posts have no comments in tuimeta.")
 	}
@@ -58,7 +59,7 @@ func (f *Fake) LoadComments(ctx context.Context, postID, repliesOf int64, more b
 	if !ok {
 		return nil, false, errNoPost
 	}
-	list, per := w.commentsOf(i, f.net == proto.Threads), CommentPage
+	list, per := f.commentsOf(w, i), CommentPage
 	if repliesOf != 0 {
 		parent, ok := w.findComment(i, repliesOf)
 		if !ok {
@@ -148,9 +149,11 @@ var threadsReplyTexts = []string{
 
 // commentsOf is post i's comments, as many as it says it has (at most
 // MaxComments), from the feed's people in turn, a few minutes apart. On
-// Threads (threads), they're replies: some with a photo or a video, some
-// with replies of their own.
-func (w *world) commentsOf(i int, threads bool) []proto.Comment {
+// Threads, they're replies: some with a photo, a video or a carousel of
+// both (made-up files, as the feed's), some with replies of their own.
+// f.mu is held.
+func (f *Fake) commentsOf(w *world, i int) []proto.Comment {
+	threads := f.net == proto.Threads
 	p := w.posts()[i]
 	if cs, ok := w.comments[p.ID]; ok {
 		return cs
@@ -169,13 +172,18 @@ func (w *world) commentsOf(i int, threads bool) []proto.Comment {
 		}
 		if threads {
 			c.Text = threadsReplyTexts[(i+j)%len(threadsReplyTexts)]
+			key := fmt.Sprintf("reply:%d", c.ID)
 			switch j % 7 {
 			case 2:
 				c.Attachment = proto.AttachPhoto
+				c.Media = []proto.Media{f.feedPhoto(key+":0", square(i+j))}
 			case 5:
 				c.Attachment = proto.AttachVideo
+				c.Media = []proto.Media{f.feedClip(key+":0", i+j, false)}
 			case 6:
 				c.Attachment, c.Text = proto.AttachCarousel, ""
+				c.Media = []proto.Media{f.feedPhoto(key+":0", tall(i+j)), f.feedClip(key+":1", i+j+1, false),
+					f.feedPhoto(key+":2", wide(i+j+2))}
 			}
 		}
 		if j%6 != 5 { // some say no likes

@@ -10,7 +10,7 @@ import (
 )
 
 // Version is the protocol version the hello line announces.
-const Version = 9
+const Version = 10
 
 // Network is "messenger", "instagram", "whatsapp" or "threads".
 type Network string
@@ -335,9 +335,12 @@ type Comment struct {
 	ReplyTo int64      `json:"reply_to,omitempty"`
 	// Attachment names what a Threads reply holds besides its text.
 	Attachment Attachment `json:"attachment,omitempty"`
+	// Media is a Threads reply's photos and videos, picked as a post's.
+	Media []Media `json:"media,omitempty"`
 }
 
-// Attachment is what a Threads reply holds besides its text: only named.
+// Attachment names what a Threads reply holds besides its text, for a
+// client that doesn't show its Media.
 type Attachment string
 
 const (

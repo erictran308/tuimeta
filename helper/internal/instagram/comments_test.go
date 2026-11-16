@@ -16,6 +16,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 
+	"github.com/erictran308/tuimeta/helper/internal/backend"
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
 )
@@ -96,7 +97,7 @@ func commentCalls(h *harness) []commentCall {
 
 func comments(t *testing.T, h *harness, post, of int64, more bool) ([]proto.Comment, bool) {
 	t.Helper()
-	cs, m, err := h.b.LoadComments(context.Background(), post, of, more)
+	cs, m, err := h.b.LoadComments(context.Background(), post, of, more, backend.Box{})
 	if err != nil {
 		t.Fatalf("LoadComments: %v", err)
 	}
@@ -211,7 +212,7 @@ func TestRepliesComeOldestFirstForTheCommentAsked(t *testing.T) {
 		t.Errorf("query %v", q)
 	}
 	// A comment's replies are asked for only through its own post.
-	if _, _, err := h.b.LoadComments(context.Background(), posts[1].ID, parent, false); err != errNoComment {
+	if _, _, err := h.b.LoadComments(context.Background(), posts[1].ID, parent, false, backend.Box{}); err != errNoComment {
 		t.Errorf("through another post: %v", err)
 	}
 }
@@ -221,19 +222,19 @@ func TestCommentsOfWhatThisSessionDidntGiveAreNotFound(t *testing.T) {
 		topPath + "?": topPage(false, "", "", commentJSON("17900000000000001", samFeed, "x", 1, 0, 0, "")),
 	})
 	ctx := context.Background()
-	if _, _, err := h.b.LoadComments(ctx, 999, 0, false); err != errNoPost {
+	if _, _, err := h.b.LoadComments(ctx, 999, 0, false, backend.Box{}); err != errNoPost {
 		t.Errorf("unknown post: %v", err)
 	}
-	if _, _, err := h.b.LoadComments(ctx, posts[0].ID, 999, false); err != errNoComment {
+	if _, _, err := h.b.LoadComments(ctx, posts[0].ID, 999, false, backend.Box{}); err != errNoComment {
 		t.Errorf("unknown comment: %v", err)
 	}
 	top, _ := comments(t, h, posts[0].ID, 0, false)
 	// After another login, the old session's posts and comments are gone.
 	h.login(mailbox(t, "", false))
-	if _, _, err := h.b.LoadComments(ctx, posts[0].ID, 0, false); err != errNoPost {
+	if _, _, err := h.b.LoadComments(ctx, posts[0].ID, 0, false, backend.Box{}); err != errNoPost {
 		t.Errorf("old post: %v", err)
 	}
-	if _, _, err := h.b.LoadComments(ctx, posts[0].ID, top[0].ID, false); err != errNoPost {
+	if _, _, err := h.b.LoadComments(ctx, posts[0].ID, top[0].ID, false, backend.Box{}); err != errNoPost {
 		t.Errorf("old comment: %v", err)
 	}
 	if n := len(commentCalls(h)); n != 1 {
@@ -270,7 +271,7 @@ func TestAPostWithoutANumericIDHasNoCommentsToAsk(t *testing.T) {
 		`{"pk":"abc","id":"xyz_1","code":"DAbcNoID01","media_type":1,"user":`+mayaFeed+`,"image_versions2":`+images(cand(1080, 1080, "n1"))+`}`,
 		`{"pk":"abc","id":"3400000000000000009_34000000002","code":"DAbcIdOK02","media_type":1,"user":`+mayaFeed+`,"image_versions2":`+images(cand(1080, 1080, "n2"))+`}`)})
 	posts, _ := load(t, h, false)
-	if _, _, err := h.b.LoadComments(context.Background(), posts[0].ID, 0, false); err != errNoMediaID {
+	if _, _, err := h.b.LoadComments(context.Background(), posts[0].ID, 0, false, backend.Box{}); err != errNoMediaID {
 		t.Errorf("got %v", err)
 	}
 	comments(t, h, posts[1].ID, 0, false)
@@ -312,7 +313,7 @@ func TestACommentsRefusalSaysWhatToDo(t *testing.T) {
 	} {
 		h, posts, _ := commentsHarness(t, nil)
 		h.api.comments = func(string, url.Values) ([]byte, error) { return c.body, c.err }
-		_, _, err := h.b.LoadComments(context.Background(), posts[0].ID, 0, false)
+		_, _, err := h.b.LoadComments(context.Background(), posts[0].ID, 0, false, backend.Box{})
 		var pe *proto.Error
 		if !errors.As(err, &pe) || pe.Code != c.want.Code || pe.Message != c.want.Message {
 			t.Errorf("%s / %v: got %v, want %v", c.body, c.err, err, c.want)

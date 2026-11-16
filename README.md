@@ -130,15 +130,15 @@ The status bar lists the keys for wherever you are, and `?` lists them all.
 | | `gd` | Go to the message a reply answers |
 | Instagram and Threads feeds | `j` / `k`, `gg` / `G` | Next, previous post |
 | | `[` / `]` | The photo or video before / after in a carousel |
-| | `Enter` | Show the photo, or play the video (inside Pepper; elsewhere in your player); on a Threads post with a link's card, the link |
+| | `Enter` | Show the photo, or play the video (inside Pepper; elsewhere in your player); on Threads, the post it quotes or its link's card (a link to an Instagram or Threads post shows that post here). A post with several of these asks which |
 | | `Space` / `m` | Pause / mute the video |
 | | `f` | Play the video filling the window (in Pepper), or put it back over its post; `Esc` too |
 | | `,` / `.` | Back / on 5 seconds (a seek bar shows under the video in Pepper) |
-| | `o` / `y` | Open the post on instagram.com or threads.com / copy its link |
+| | `o` / `y` | Open the post on instagram.com or threads.com / copy its link, its text, its other links or its photo (asking which when there are several) |
 | | `r` | Reload, for the newest posts |
 | | `:following` / `:for-you` | Threads: Following (only the accounts you follow), or For you again |
-| | `c` | The post's comments (Threads' replies), in a pane beside it while its video plays on (`Enter` shows a comment's replies, `y` copies one, `h` / `l` go between post and comments, `Esc` closes) |
-| | `Esc` | On a post a link opened: on to the feed (`Ctrl-o` goes back to the chat) |
+| | `c` | The post's comments (Threads' replies), in a pane beside it while its video plays on (`Enter` shows a comment's replies or opens its photo or video, asking which when it has both, `v` a reply's photo or video, `[` / `]` its others, `y` copies one, `h` / `l` go between post and comments, `Esc` closes) |
+| | `Esc` | On a post a link opened: on to the feed, or back to the one it was opened from (`Ctrl-o` goes back to the chat) |
 | Writing | `Enter` | Send |
 | | `Alt-Enter` / `Ctrl-j` | New line |
 | | `:` and a few letters, `Tab` | An emoji by its shortcode |
@@ -182,8 +182,8 @@ In any other terminal you see each video's cover, with `▶` and its length, and
 When you're logged in to Threads, it has a tab of its own (and, if it's your only network, the list) with one row, **Feed**: Threads has no chats here. `Enter` opens it where a chat would open, laid out as threads.com lays it out.
 
 - **For you and Following.** It opens on For you, Threads' picks; `:following` switches to Following, the accounts you follow, newest first, and `:for-you` back (either opens Threads' feed from anywhere). `r` starts again from the newest.
-- **Posts** are one narrow column: the author's picture on the left, their username and when beside it, the text, then the photos and videos side by side (as many as fit whole, `+2` for the rest: `[` and `]` go through them), then likes, replies, reposts and shares. A post that quotes another shows it in a box, a link shows its card (its picture, title and where it goes, by host) in one too, and `Enter` on a post with a link and no photo opens the link, asking first if its address can pass for another site's. A thread of several posts is joined by a line down from the pictures; a repost says who reposted it.
-- **Replies:** `c` opens a post's replies in a pane beside it, top ones first, as Instagram's comments open; `Enter` shows a reply's own replies. A photo or video in a reply is only named.
+- **Posts** are one narrow column: the author's picture on the left, their username and when beside it, the text, then the photos and videos side by side (as many as fit whole, `+2` for the rest: `[` and `]` go through them), then likes, replies, reposts and shares. A post that quotes another shows it in a box, a link shows its card (its picture, title and where it goes, by host) in one too, and `Enter` opens the photo or video, the quoted post (here, in the feed's place) or the link (asking first if its address can pass for another site's; a link to an Instagram or Threads post shows that post here too, while you're logged in to its network), with a menu asking which when a post has several. `Esc` comes back to the feed. `y` copies the post's link, its text, its other links or its photo, asking which the same way. A thread of several posts is joined by a line down from the pictures; a repost says who reposted it.
+- **Replies:** `c` opens a post's replies in a pane beside it, top ones first, as Instagram's comments open; `Enter` shows a reply's own replies. A reply's photos and videos show under its text: `Enter` (or `v`) opens the photo, or plays the video over its picture in Pepper, asking first whether you meant its replies when it has some, and `[` / `]` go through several.
 - **Videos** play in Pepper as Instagram's do.
 - **For you tells Threads what you look at.** tuimeta loads the feed with the same requests threads.com makes (its own page, and the GraphQL queries its code makes, never one that changes anything), and as on the website, each request for For you's next page names the posts you've scrolled past and how long each stayed on screen. A post counts by the website's own rule (all of it, half the pane, or about 200 pixels of it in view, for at least a quarter of a second), and only while tuimeta's window has focus and you pressed a key in the last few minutes. Without these reports Threads sends far fewer posts a page, then empty pages: in a test on 2026-11-07, about 7 rows a page with them and 2 or 3 without. Following sends none, as on the website, and neither do replies or a post opened by its link. None of the site's other logging requests are made, and nothing is liked, reposted or followed. When Threads changes how it's asked for its feed, the helper reads how in threads.com's own JavaScript (fetched without your cookies) and goes on.
 

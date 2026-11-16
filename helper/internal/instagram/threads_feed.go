@@ -670,24 +670,7 @@ func postOf(fs feedFiles, m *threadsMedia, box backend.Box, st *feedStats, quote
 		st.noCode++
 		return proto.Post{}, false
 	}
-	var items []*feedMedia
-	switch m.MediaType {
-	case 1, 2:
-		items = []*feedMedia{&m.feedMedia}
-	case 8:
-		for i := range m.Carousel {
-			if len(items) == maxCarousel {
-				break
-			}
-			items = append(items, &m.Carousel[i])
-		}
-	}
-	var media []proto.Media
-	for _, it := range items {
-		if md, ok := fs.mediaOf(it, box, st); ok {
-			media = append(media, md)
-		}
-	}
+	media := fs.postMedia(m, box, st)
 	p := proto.Post{
 		Author: proto.FeedAuthor{
 			Name:     runes(strings.TrimSpace(m.User.FullName), maxAuthor),
@@ -739,6 +722,31 @@ func postOf(fs feedFiles, m *threadsMedia, box backend.Box, st *feedStats, quote
 		return proto.Post{}, false
 	}
 	return p, true
+}
+
+// postMedia is a Threads post's (or reply's) photos and videos, in
+// order, at most maxCarousel, registering their files; nil for one of
+// text alone. One that can't be read is left out.
+func (fs feedFiles) postMedia(m *threadsMedia, box backend.Box, st *feedStats) []proto.Media {
+	var items []*feedMedia
+	switch m.MediaType {
+	case 1, 2:
+		items = []*feedMedia{&m.feedMedia}
+	case 8:
+		for i := range m.Carousel {
+			if len(items) == maxCarousel {
+				break
+			}
+			items = append(items, &m.Carousel[i])
+		}
+	}
+	var media []proto.Media
+	for _, it := range items {
+		if md, ok := fs.mediaOf(it, box, st); ok {
+			media = append(media, md)
+		}
+	}
+	return media
 }
 
 // threadsURL is where a post is on threads.com, "" unless its author's

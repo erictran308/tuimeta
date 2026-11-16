@@ -89,7 +89,8 @@ func TestFakeThreadsHasTwoFeedsOfEverythingAThreadsPostCanBeAndNoChats(t *testin
 		t.Errorf("%d posts continue a thread", continues)
 	}
 
-	// Replies, some with an attachment, some with replies of their own.
+	// Replies, some with photos and videos (files to download, as the
+	// feed's), some with replies of their own.
 	var post proto.Post
 	for _, p := range forYou {
 		if p.Comments != nil && *p.Comments >= 20 {
@@ -99,18 +100,40 @@ func TestFakeThreadsHasTwoFeedsOfEverythingAThreadsPostCanBeAndNoChats(t *testin
 	}
 	replies := h.comments(map[string]any{"post_id": post.ID})
 	replies.Comments = append(replies.Comments, h.comments(map[string]any{"post_id": post.ID, "more": true}).Comments...)
-	attached := 0
+	attached := map[proto.Attachment]int{}
 	var parent proto.Comment
+	var files []int32
 	for _, c := range replies.Comments {
 		if c.Attachment != "" {
-			attached++
+			attached[c.Attachment]++
+			if len(c.Media) == 0 {
+				t.Errorf("%s without media: %+v", c.Attachment, c)
+			}
+		}
+		for _, m := range c.Media {
+			if m.FileID == 0 || m.Thumbnail == nil {
+				t.Errorf("media %+v", m)
+			}
+			files = append(files, m.FileID)
 		}
 		if c.Replies > 0 && parent.ID == 0 {
 			parent = c
 		}
 	}
-	if attached == 0 || parent.ID == 0 {
-		t.Fatalf("%d with attachments, a parent %+v", attached, parent)
+	if len(attached) != 3 || parent.ID == 0 {
+		t.Fatalf("attachments %v, a parent %+v", attached, parent)
+	}
+	// Their files download as the feed's do.
+	for _, id := range files[:2] {
+		from := h.c.Mark()
+		h.ok("download", map[string]any{"file_id": id, "priority": "high"})
+		done := h.c.Event("file", from, func(l wiretest.Line) bool {
+			f := wiretest.Field[proto.File](t, l, "file")
+			return f.ID == id && (f.Done || f.Error != "")
+		})
+		if f := wiretest.Field[proto.File](t, done, "file"); f.Path == nil || f.Error != "" {
+			t.Errorf("file %d: %s", id, done.Raw)
+		}
 	}
 	under := h.comments(map[string]any{"post_id": post.ID, "replies_of": parent.ID}).Comments
 	var nested proto.Comment

@@ -335,18 +335,20 @@ type commenter struct {
 
 	cmu    sync.Mutex
 	casked [][3]int64 // post, replies_of, more (0 or 1)
-	posted []string   // "code username" of each load_post
+	cboxes []backend.Box
+	posted []string // "code username" of each load_post
 	crun   int
 	cmost  int
 }
 
-func (c *commenter) LoadComments(ctx context.Context, post, of int64, more bool) ([]proto.Comment, bool, error) {
+func (c *commenter) LoadComments(ctx context.Context, post, of int64, more bool, box backend.Box) ([]proto.Comment, bool, error) {
 	c.cmu.Lock()
 	m := int64(0)
 	if more {
 		m = 1
 	}
 	c.casked = append(c.casked, [3]int64{post, of, m})
+	c.cboxes = append(c.cboxes, box)
 	c.crun++
 	c.cmost = max(c.cmost, c.crun)
 	c.cmu.Unlock()
@@ -617,6 +619,19 @@ func TestCommentsGoToTheNetworkThatGaveThePost(t *testing.T) {
 	if asked, _ := cm.asked(); len(asked) != 1 || asked[0] != [3]int64{7, 3, 1} {
 		t.Errorf("asked %v", asked)
 	}
+	// The box a comment's picture is drawn in, read as load_feed's: kept
+	// within bounds, none without both sides.
+	h.c.Call("load_comments", map[string]any{"post_id": 7, "width": 300, "height": 99999})
+	h.c.Call("load_comments", map[string]any{"post_id": 7, "width": 300})
+	h.c.Call("load_comments", map[string]any{"post_id": 7, "width": -1, "height": 200})
+	h.c.Call("load_comments", map[string]any{"post_id": 7, "width": 320, "height": 240})
+	cm.cmu.Lock()
+	boxes := cm.cboxes
+	cm.cmu.Unlock()
+	want := []backend.Box{{}, {Width: 300, Height: MaxBoxSide}, {}, {}, {Width: 320, Height: 240}}
+	if !slices.Equal(boxes, want) {
+		t.Errorf("boxes %v", boxes)
+	}
 	for _, params := range []any{map[string]any{}, map[string]any{"post_id": -1}, map[string]any{"post_id": 7, "replies_of": -2}, "x"} {
 		if l := h.c.Call("load_comments", params); l.Error == nil || l.Error.Code != proto.BadRequest {
 			t.Errorf("%v: %s", params, l.Raw)
@@ -627,7 +642,7 @@ func TestCommentsGoToTheNetworkThatGaveThePost(t *testing.T) {
 	if l := h.c.Call("load_comments", map[string]any{"post_id": 7}); l.Error == nil || l.Error.Code != proto.NotFound {
 		t.Errorf("after logout: %s", l.Raw)
 	}
-	if asked, _ := cm.asked(); len(asked) != 1 {
+	if asked, _ := cm.asked(); len(asked) != 5 {
 		t.Errorf("asked %v", asked)
 	}
 }

@@ -50,7 +50,7 @@ const SELECTED_TEXT_LINES: usize = 40;
 const QUOTE_LINES: usize = 3;
 const SELECTED_QUOTE_LINES: usize = 8;
 /// Columns between photos side by side.
-const MEDIA_GAP: u16 = 1;
+pub(super) const MEDIA_GAP: u16 = 1;
 /// Nerd Font icons for reposts and shares, from the same Font Awesome set
 /// as the feed's heart and bubble.
 const REPOST: &str = "\u{f079}";
@@ -438,14 +438,9 @@ fn layout(
     let row = media_row(post, shown, shape);
     let mut playing_at = None;
     if !row.items.is_empty() {
-        // What isn't a picture, by its column from the text's left: a video
-        // with no cover says so, and the row says how many more there are
-        // past its right edge.
-        let mut labels: Vec<(u16, String)> = Vec::new();
-        let mut x = 0;
-        for &(index, cols) in &row.items {
-            let item = &post.media[index];
-            if let Some(still) = &item.still {
+        let (placed, rows) = row_lines(&post.media, &row, width, colors);
+        for (index, x, cols) in placed {
+            if let Some(still) = &post.media[index].still {
                 pictures.push(Picture {
                     still: still.clone(),
                     x: BAR + GUTTER + x,
@@ -454,32 +449,12 @@ fn layout(
                     rows: row.rows,
                     avatar: false,
                 });
-            } else {
-                let label = truncate("▶ Video", cols.into());
-                let pad = cols.saturating_sub(label.width() as u16) / 2;
-                labels.push((x + pad, label));
             }
             if index == shown && playing.is_some() {
                 playing_at = Some(Rect::new(BAR + GUTTER + x, media_top, cols, row.rows));
             }
-            x += cols + MEDIA_GAP;
         }
-        let more = format!("+{}", row.hidden);
-        if row.hidden > 0 && usize::from(x) + more.width() <= width {
-            labels.push((x, more));
-        }
-        for r in 0..row.rows {
-            let mut spans = Vec::new();
-            if r == row.rows / 2 {
-                let mut at = 0;
-                for (column, label) in &labels {
-                    spans.push(Span::from(" ".repeat(usize::from(column - at))));
-                    spans.push(Span::from(label.clone()).fg(colors.subtle));
-                    at = column + label.width() as u16;
-                }
-            }
-            body.push(spans);
-        }
+        body.extend(rows);
         // The seek bar's row, under a video, and space before the counts.
         body.push(Vec::new());
     }
@@ -644,65 +619,127 @@ fn media_label(media: &[Item]) -> Option<String> {
 /// A post's photos and videos side by side, as tall as each other: which
 /// show (by index, with their columns), how tall, and how many more are
 /// past the right edge.
-struct MediaRow {
-    items: Vec<(usize, u16)>,
-    rows: u16,
-    hidden: usize,
+pub(super) struct MediaRow {
+    pub items: Vec<(usize, u16)>,
+    pub rows: u16,
+    pub hidden: usize,
 }
 
-/// The row of `post`'s photos and videos that shows `shown`: from the
-/// first, or from where `shown` is the last that fits whole. A picture
-/// is never cut at the edge (some terminals squash one that is), so those
-/// that don't fit are counted instead. One alone is as wide as it may be.
+/// Where a photo or video of a row goes: its index among the media, its
+/// column from the row's left, and how wide it is.
+pub(super) type Placed = (usize, u16, u16);
+
+/// The blank lines a row of photos and videos takes, one for each of its
+/// `rows`, with what isn't a picture said in the middle one: `▶ Video`
+/// where one has no still, and `+N` past the right edge for those that
+/// don't fit, when there's room in `width`. Returns where each one shown
+/// goes, with the lines.
+pub(super) fn row_lines(
+    media: &[Item],
+    row: &MediaRow,
+    width: usize,
+    colors: &Colors,
+) -> (Vec<Placed>, Vec<Vec<Span<'static>>>) {
+    let mut placed = Vec::new();
+    let mut labels: Vec<(usize, String)> = Vec::new();
+    let mut x: u16 = 0;
+    for &(index, cols) in &row.items {
+        if media[index].still.is_none() {
+            let what = if media[index].video {
+                "▶ Video"
+            } else {
+                "Photo"
+            };
+            let label = truncate(what, cols.into());
+            let pad = usize::from(cols).saturating_sub(label.width()) / 2;
+            labels.push((usize::from(x) + pad, label));
+        }
+        placed.push((index, x, cols));
+        x = x.saturating_add(cols + MEDIA_GAP);
+    }
+    let more = format!("+{}", row.hidden);
+    if row.hidden > 0 && usize::from(x) + more.width() <= width {
+        labels.push((usize::from(x), more));
+    }
+    let lines = (0..row.rows)
+        .map(|r| {
+            let mut spans = Vec::new();
+            if r == row.rows / 2 {
+                let mut at = 0;
+                for (column, label) in &labels {
+                    spans.push(Span::from(" ".repeat(column.saturating_sub(at))));
+                    at = (*column).max(at) + label.width();
+                    spans.push(Span::from(label.clone()).fg(colors.subtle));
+                }
+            }
+            spans
+        })
+        .collect();
+    (placed, lines)
+}
+
+/// The row of `post`'s photos and videos that shows `shown`.
 fn media_row(post: &Post, shown: usize, shape: &Shape) -> MediaRow {
+    row_of(&post.media, shown, shape.width, shape.max_rows, shape.font)
+}
+
+/// The row of photos and videos `media`, at most `width` columns wide and
+/// `max_rows` tall, that shows `shown`: from the first, or from where
+/// `shown` is the last that fits whole. A picture is never cut at the edge
+/// (some terminals squash one that is), so those that don't fit are
+/// counted instead. One alone is as wide as it may be.
+pub(super) fn row_of(
+    media: &[Item],
+    shown: usize,
+    width: u16,
+    max_rows: u16,
+    font: FontSize,
+) -> MediaRow {
     let none = MediaRow {
         items: Vec::new(),
         rows: 0,
         hidden: 0,
     };
-    if post.media.is_empty() {
+    if media.is_empty() {
         return none;
     }
-    let (fw, fh) = (
-        f64::from(shape.font.width.max(1)),
-        f64::from(shape.font.height.max(1)),
-    );
+    let (fw, fh) = (f64::from(font.width.max(1)), f64::from(font.height.max(1)));
     let shape_of = |item: &Item| {
         item.still
             .as_ref()
             .filter(|s| s.width > 0 && s.height > 0)
             .map_or(4.0 / 5.0, |s| f64::from(s.width) / f64::from(s.height))
     };
-    let width = f64::from(shape.width.max(1));
-    let max_rows = f64::from(shape.max_rows.max(1));
-    let rows = match post.media.len() {
+    let cols_wide = width;
+    let width = f64::from(cols_wide.max(1));
+    let max_rows = f64::from(max_rows.max(1));
+    let rows = match media.len() {
         // As tall as it is at the full width, at most max_rows.
-        1 => (width * fw / shape_of(&post.media[0]) / fh).clamp(1.0, max_rows),
+        1 => (width * fw / shape_of(&media[0]) / fh).clamp(1.0, max_rows),
         _ => max_rows,
     };
-    let cols: Vec<u16> = post
-        .media
+    let cols: Vec<u16> = media
         .iter()
-        .map(|item| ((rows * fh * shape_of(item) / fw).round() as u16).clamp(2, shape.width.max(2)))
+        .map(|item| ((rows * fh * shape_of(item) / fw).round() as u16).clamp(2, cols_wide.max(2)))
         .collect();
     let fits = |from: usize, to: usize| {
         cols[from..=to].iter().map(|&c| u32::from(c)).sum::<u32>()
             + u32::from(MEDIA_GAP) * (to - from) as u32
-            <= u32::from(shape.width)
+            <= u32::from(cols_wide)
     };
-    let shown = shown.min(post.media.len() - 1);
+    let shown = shown.min(media.len() - 1);
     let mut first = 0;
     while first < shown && !fits(first, shown) {
         first += 1;
     }
     let mut last = first;
-    while last + 1 < post.media.len() && fits(first, last + 1) {
+    while last + 1 < media.len() && fits(first, last + 1) {
         last += 1;
     }
     MediaRow {
         items: (first..=last).map(|i| (i, cols[i])).collect(),
         rows: rows.round() as u16,
-        hidden: post.media.len() - 1 - last,
+        hidden: media.len() - 1 - last,
     }
 }
 

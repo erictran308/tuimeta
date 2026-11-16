@@ -196,7 +196,7 @@ func TestALoginOfAnotherThreadsAccountNeverWaitsOnTheFeed(t *testing.T) {
 		t.Errorf("requests made: %v", h.site.asked()[asked:])
 	}
 	// Nothing of the other account's feed carries over.
-	if _, _, err := h.b.LoadComments(ctx, posts[0].ID, 0, false); err != errNoPost {
+	if _, _, err := h.b.LoadComments(ctx, posts[0].ID, 0, false, backend.Box{}); err != errNoPost {
 		t.Errorf("the other account's post: %v", err)
 	}
 	h.answers(tFeed("", false, tThread("", tPost("101", "maya.lens", 19, "a post"))))
@@ -686,28 +686,74 @@ func TestThreadsRepliesAreThePostsPagesQueries(t *testing.T) {
 	posts, _ := h.feed(false, "")
 	post := posts[0].ID
 
-	reply := func(pk, text string, mediaType int) string {
-		return tPost(pk, "sam.climbs", mediaType, text, `"text_post_app_info":`+tInfo(``))
+	reply := func(pk, text string, mediaType int, more ...string) string {
+		return tPost(pk, "sam.climbs", mediaType, text, append([]string{`"text_post_app_info":` + tInfo(``)}, more...)...)
 	}
+	video := `"video_versions":[{"width":720,"height":1280,"url":"` + cdn + `/v/rclip_720.mp4?oh=s"}],"video_duration":4.2,"original_width":720,"original_height":1280,"image_versions2":` + tImages("rcover", 1080, 1920)
+	carousel := `"carousel_media":[{"media_type":1,"image_versions2":` + tImages("rc1", 1080, 1350) + `},{"media_type":2,` + video + `}]`
 	h.answers(
-		tReplies("r-1", true, reply("701", "first", 19), reply("702", "", 1), reply("703", "clip", 2), reply("704", "many", 8)),
+		tReplies("r-1", true, reply("701", "first", 19), reply("702", "", 1, `"image_versions2":`+tImages("rp", 1080, 1350)),
+			reply("703", "clip", 2, video), reply("704", "many", 8, carousel), reply("706", "unreadable", 1)),
 		tReplies("", false, reply("705", "later", 19)),
 		tReplies("", false, reply("801", "nested", 19)),
 	)
+	// The replies pane draws a picture at most 270 by 400 pixels.
+	box := backend.Box{Width: 270, Height: 400}
 	load := func(of int64, more bool) ([]proto.Comment, bool) {
 		t.Helper()
-		cs, m, err := h.b.LoadComments(context.Background(), post, of, more)
+		cs, m, err := h.b.LoadComments(context.Background(), post, of, more, box)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return cs, m
 	}
 	cs, more := load(0, false)
-	if len(cs) != 4 || !more || cs[0].Text != "first" || cs[0].Replies != 7 || *cs[0].Likes != 42 || cs[0].ReplyTo != 0 {
+	if len(cs) != 5 || !more || cs[0].Text != "first" || cs[0].Replies != 7 || *cs[0].Likes != 42 || cs[0].ReplyTo != 0 {
 		t.Fatalf("first page %+v %v", cs, more)
 	}
 	if cs[0].Attachment != "" || cs[1].Attachment != proto.AttachPhoto || cs[2].Attachment != proto.AttachVideo || cs[3].Attachment != proto.AttachCarousel {
 		t.Errorf("attachments %v %v %v %v", cs[0].Attachment, cs[1].Attachment, cs[2].Attachment, cs[3].Attachment)
+	}
+	// Their photos and videos, picked as the feed's: the viewer's photo
+	// about 1080 px wide, the drawn one the smallest filling the box.
+	if len(cs[0].Media) != 0 {
+		t.Errorf("text alone: %+v", cs[0].Media)
+	}
+	photo := cs[1].Media
+	if len(photo) != 1 || photo[0].Kind != proto.Photo || photo[0].Width != 1080 || photo[0].Thumbnail == nil ||
+		photo[0].Thumbnail.Width != 540 || photo[0].Thumbnail.FileID == photo[0].FileID {
+		t.Errorf("photo %+v", photo)
+	}
+	clip := cs[2].Media
+	if len(clip) != 1 || clip[0].Kind != proto.Video || clip[0].FileID == 0 || clip[0].Mime != "video/mp4" ||
+		clip[0].Duration != 5 || clip[0].Thumbnail == nil || clip[0].Thumbnail.Width != 540 {
+		t.Errorf("video %+v", clip)
+	}
+	if car := cs[3].Media; len(car) != 2 || car[0].Kind != proto.Photo || car[1].Kind != proto.Video || car[1].FileID == 0 {
+		t.Errorf("carousel %+v", car)
+	}
+	// A photo with no picture to show is left out, and still named.
+	if cs[4].Attachment != proto.AttachPhoto || len(cs[4].Media) != 0 {
+		t.Errorf("unreadable %+v", cs[4])
+	}
+	// Every file is Threads', and only downloaded when asked for.
+	for _, c := range cs {
+		for _, m := range c.Media {
+			if m.Thumbnail == nil {
+				t.Errorf("no thumbnail: %+v", m)
+				continue
+			}
+			for _, id := range []int32{m.FileID, m.Thumbnail.FileID} {
+				if ref, ok := h.deps.Files.Get(id); !ok || ref.Network != proto.Threads {
+					t.Errorf("file %d: %+v", id, ref)
+				}
+			}
+		}
+	}
+	// On the wire, under "media"; none for text alone.
+	raw, _ := json.Marshal(cs[:2])
+	if strings.Count(string(raw), `"media":[`) != 1 {
+		t.Errorf("wire %s", raw)
 	}
 	form := h.site.lastForm()
 	v := vars(t, form)
@@ -729,10 +775,10 @@ func TestThreadsRepliesAreThePostsPagesQueries(t *testing.T) {
 	if len(nested) != 1 || nested[0].ReplyTo != cs[0].ID || v["postID"] != "701" {
 		t.Errorf("nested %+v %v", nested, v)
 	}
-	if _, _, err := h.b.LoadComments(context.Background(), post+50, 0, false); err != errNoPost {
+	if _, _, err := h.b.LoadComments(context.Background(), post+50, 0, false, box); err != errNoPost {
 		t.Errorf("unknown post: %v", err)
 	}
-	if _, _, err := h.b.LoadComments(context.Background(), post, 99999, false); err != errNoComment {
+	if _, _, err := h.b.LoadComments(context.Background(), post, 99999, false, box); err != errNoComment {
 		t.Errorf("unknown comment: %v", err)
 	}
 }

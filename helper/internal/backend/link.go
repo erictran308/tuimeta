@@ -119,7 +119,8 @@ func Username(s string) bool {
 }
 
 // Box is the largest box, in pixels, tuimeta draws a post's picture in
-// (load_feed's width and height); zero when it didn't say.
+// (load_feed's width and height), or a comment's (load_comments'); zero
+// when it didn't say.
 type Box struct {
 	Width, Height int
 }
@@ -131,9 +132,10 @@ type Commenter interface {
 	// repliesOf (a comment id it gave) of that comment's replies, oldest
 	// first, and whether more remain. Without more, the first page; with
 	// it, the page after the last one given. It never tells the network
-	// what was read. Errors: not_found for a post or comment it didn't give
-	// in this session.
-	LoadComments(ctx context.Context, postID, repliesOf int64, more bool) (comments []proto.Comment, hasMore bool, err error)
+	// what was read. box is where a comment's pictures are drawn, for the
+	// size of their thumbnails. Errors: not_found for a post or comment it
+	// didn't give in this session.
+	LoadComments(ctx context.Context, postID, repliesOf int64, more bool, box Box) (comments []proto.Comment, hasMore bool, err error)
 }
 
 // PhoneDigits reads a phone number in international form: digits, with an

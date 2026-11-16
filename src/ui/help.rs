@@ -97,10 +97,13 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("j / k", "Next / previous post"),
             ("gg / G", "First / last post loaded"),
             ("Ctrl-d / Ctrl-u", "Three posts down / up"),
-            ("[ / ]", "The photo or video before / after in a carousel"),
+            (
+                "[ / ] or ← / →",
+                "The photo or video before / after in a carousel",
+            ),
             (
                 "Enter",
-                "Show the photo, or play the video (inside Pepper; elsewhere in your player)",
+                "Open the photo or video, or on Threads the quoted post or link card; a menu asks which when there are several",
             ),
             ("Space / m", "Pause / mute the video playing"),
             (", / .", "Back / on 5 seconds in the video playing"),
@@ -116,7 +119,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 ":following",
                 "Threads: only the accounts you follow (:for-you goes back)",
             ),
-            ("y", "Copy the post's link"),
+            (
+                "y",
+                "Copy the post's link, its text, its other links or its photo; a menu asks which",
+            ),
             ("r", "Reload: the newest posts"),
             (
                 "c",
@@ -125,7 +131,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("l", "Over to the comments pane, while it's open"),
             (
                 "Esc",
-                "Stop the video, or go back (from a post a link opened: its feed)",
+                "Stop the video, or go back (from a post a link opened: the feed it came from)",
             ),
         ],
     ),
@@ -136,16 +142,27 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("g / G", "First / last loaded"),
             (
                 "Enter",
-                "Show or hide a comment's replies; on a reply, more of them",
+                "Show or hide a comment's replies (on a reply, more of them), or open its photo or video; a menu asks which",
             ),
-            ("y", "Copy the comment"),
+            (
+                "v",
+                "A reply's photo, or its video over its picture (inside Pepper)",
+            ),
+            ("[ / ] or ← / →", "A reply's photo or video before / after"),
+            (
+                "y",
+                "Copy the comment, or its photo or video; a menu asks which",
+            ),
             ("o", "Open the post on its website, to answer there"),
             (
                 "Space / m",
                 "Pause / mute the post's video, playing beside them",
             ),
             (", / .", "Back / on 5 seconds in it"),
-            ("f", "Its video filling the window"),
+            (
+                "f",
+                "The video filling the window: a reply's, else the post's",
+            ),
             ("h", "Back to the post"),
             ("Esc / c", "Close them"),
         ],

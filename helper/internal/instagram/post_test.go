@@ -115,7 +115,7 @@ func TestALinkedPostIsAskedForAsItsPageAsksAndKeepsTheFeedsID(t *testing.T) {
 		}
 		return topPage(false, "", ""), nil
 	}
-	if _, _, err := h.b.LoadComments(context.Background(), p.ID, 0, false); err != nil {
+	if _, _, err := h.b.LoadComments(context.Background(), p.ID, 0, false, backend.Box{}); err != nil {
 		t.Errorf("LoadComments: %v", err)
 	}
 }

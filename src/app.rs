@@ -78,6 +78,9 @@ pub enum Screen {
 /// to.
 pub struct Playing {
     pub post_id: i64,
+    /// The comment on that post whose video it is, playing over its
+    /// picture in the comments pane; `None` for the post's own.
+    pub comment: Option<i64>,
     pub file_id: i32,
     /// The token its box is placed with ([`crate::pepper`]).
     token: String,
@@ -209,7 +212,8 @@ pub struct Account {
     pub error: Option<String>,
 }
 
-/// Something in a message that Enter opens or `y` copies.
+/// Something in a message, or a post of a feed, that Enter opens or `y`
+/// copies.
 pub enum Target {
     File(MediaFile),
     /// Message `message_id`'s photo, which opens in the viewer.
@@ -218,8 +222,19 @@ pub enum Target {
         file: MediaFile,
     },
     Link(Link),
-    /// The whole text or caption; only copied.
-    Text(String),
+    /// The whole text or caption, and what the menu calls it; only copied.
+    Text(String, &'static str),
+    /// Feed post `post_id`'s photo or video, or its `comment`'s: a photo
+    /// opens in the viewer, a video plays as Enter plays it. Only one with
+    /// a file is offered.
+    Media {
+        post_id: i64,
+        comment: Option<i64>,
+        item: feed::Item,
+    },
+    /// The selected comment's replies shown or hidden, or more of its
+    /// comment's, as the menu says ("View 3 replies"); only opened.
+    Replies(String),
 }
 
 impl Target {
@@ -227,7 +242,9 @@ impl Target {
         match self {
             Target::File(file) | Target::Photo { file, .. } => &file.label,
             Target::Link(link) => &link.url,
-            Target::Text(_) => "Whole message",
+            Target::Text(_, label) => label,
+            Target::Media { item, .. } => item.file.as_ref().map_or("Photo", |f| &f.label),
+            Target::Replies(label) => label,
         }
     }
 }
@@ -2646,14 +2663,19 @@ impl App {
             false => (self.last_input + self.away_after()).min(now),
         };
         // A video filling the window hides the posts drawn under it.
+        // Its post is what's looked at while it plays; with a reply's video,
+        // no post is.
         let filling = self
             .playing
             .as_ref()
             .filter(|p| p.full_screen)
-            .map(|p| p.post_id);
+            .map(|p| match p.comment {
+                None => vec![p.post_id],
+                Some(_) => Vec::new(),
+            });
         if let Some(feed) = self.feed.as_mut() {
-            if let Some(post) = filling {
-                feed.drawn = vec![post];
+            if let Some(drawn) = filling {
+                feed.drawn = drawn;
             }
             feed.note_views(watched, until);
         }
@@ -2982,20 +3004,19 @@ impl App {
                 self.status =
                     Some("It just came in or changed: press Enter again to open it".into());
             }
-            1 => self.open_target(targets.remove(0)),
-            _ => self.show_menu(id, MenuAction::Open, targets),
+            _ => self.open_or_pick(Some(id), MenuAction::Open, targets),
         }
     }
 
-    /// The menu of what to open or copy in message `id`, the first item
-    /// picked.
-    fn show_menu(&mut self, id: i64, action: MenuAction, targets: Vec<Target>) {
+    /// The menu of what to open or copy in message `id` (`None` for a feed's
+    /// post or comment), the first item picked.
+    fn show_menu(&mut self, id: Option<i64>, action: MenuAction, targets: Vec<Target>) {
         self.menu = Some(PickMenu {
             action,
             targets,
             selected: 0,
         });
-        self.menu_message = Some(id);
+        self.menu_message = id;
     }
 
     /// `r`: answer the message under the cursor. Goes straight to Insert mode,
@@ -3409,7 +3430,24 @@ impl App {
                 },
                 None => self.open_link_outside(link),
             },
-            Target::Text(_) => {}
+            Target::Media {
+                post_id,
+                comment,
+                item,
+            } => self.open_media(post_id, comment, item),
+            Target::Replies(_) => self.comment_replies(),
+            Target::Text(..) => {}
+        }
+    }
+
+    /// Opens or copies the one target there is, or puts up a menu asking
+    /// which, about message `about` of the open chat (`None` for a feed's).
+    fn open_or_pick(&mut self, about: Option<i64>, action: MenuAction, mut targets: Vec<Target>) {
+        match (targets.len(), action) {
+            (0, _) => {}
+            (1, MenuAction::Open) => self.open_target(targets.remove(0)),
+            (1, MenuAction::Copy) => self.copy_target(targets.remove(0)),
+            _ => self.show_menu(about, action, targets),
         }
     }
 
@@ -3481,7 +3519,27 @@ impl App {
             return;
         };
         if chats::is_feed(view.chat_id) {
-            self.view_next_feed_photo(view.message_id, view.photo.file_id, newer);
+            let (post_id, file_id) = (view.message_id, view.photo.file_id);
+            let Some(comment_id) = view.comment else {
+                self.view_next_feed_photo(post_id, file_id, newer);
+                return;
+            };
+            // A comment's photo goes through that comment's.
+            let network = chats::feed_network(view.chat_id);
+            let next = self
+                .comments
+                .as_mut()
+                .filter(|c| c.post_id == post_id)
+                .and_then(|c| c.next_photo(comment_id, file_id, newer));
+            match (next, network) {
+                (Some(Some(item)), Some(network)) => {
+                    if let Some(view) = feed_photo(network, post_id, Some(comment_id), &item) {
+                        self.photo_view = Some(view);
+                    }
+                }
+                _ if newer => self.status = Some("No more photos after this one".into()),
+                _ => self.status = Some("No photos before this one".into()),
+            }
             return;
         }
         let Some(open) = self.open.as_ref().filter(|o| o.chat_id == view.chat_id) else {
@@ -3679,14 +3737,13 @@ impl App {
         };
         let mut targets = Vec::new();
         if !msg.source_text.is_empty() {
-            targets.push(Target::Text(msg.source_text.clone()));
+            targets.push(Target::Text(msg.source_text.clone(), "Whole message"));
         }
         targets.extend(msg.links.iter().cloned().map(Target::Link));
         targets.extend(msg.file.clone().map(Target::File));
         match targets.len() {
             0 => self.status = Some("Nothing to copy in this message".into()),
-            1 => self.copy_target(targets.remove(0)),
-            _ => self.show_menu(id, MenuAction::Copy, targets),
+            _ => self.open_or_pick(Some(id), MenuAction::Copy, targets),
         }
     }
 
@@ -3695,15 +3752,23 @@ impl App {
     /// `copy_downloaded`.
     fn copy_target(&mut self, target: Target) {
         let text = match target {
-            Target::Text(text) => text,
+            Target::Text(text, _) => text,
             Target::Link(link) => link.url,
-            Target::File(file) | Target::Photo { file, .. } => {
+            Target::File(file)
+            | Target::Photo { file, .. }
+            | Target::Media {
+                item: feed::Item {
+                    file: Some(file), ..
+                },
+                ..
+            } => {
                 let id = file.id;
                 if self.copying.insert(id, file).is_none() {
                     self.meta.download(id);
                 }
                 return;
             }
+            Target::Media { .. } | Target::Replies(_) => return,
         };
         match self.clipboard.copy_text(&text) {
             Ok(Copied::System) => self.show_toast("Copied", &text),
@@ -4290,12 +4355,16 @@ impl App {
 
     /// Enter on a link to an Instagram or Threads post: the post alone, in
     /// its network's feed's place, loaded as the feed's posts are (only
-    /// read). Esc goes on to the feed as it was left, Ctrl-o back to the
-    /// chat.
+    /// read). Esc goes on to the feed as it was left (the one it was opened
+    /// from, if it was), Ctrl-o back to the chat.
     fn open_linked_post(&mut self, link: feed::PostLink) {
         let Some(row) = chats::feed_id(link.network) else {
             return;
         };
+        let came_from = self.feed.as_ref().map(|f| match f.linked {
+            Some(_) => f.came_from.unwrap_or(f.network),
+            None => f.network,
+        });
         if let Some(here) = self.here() {
             self.jumps.leave(here);
         }
@@ -4307,7 +4376,9 @@ impl App {
         self.chats.reveal(row);
         self.selected = Some(row);
         self.focus = Focus::Messages;
-        self.feed = Some(Feed::linked(link));
+        let mut feed = Feed::linked(link);
+        feed.came_from = came_from;
+        self.feed = Some(feed);
         self.load_linked_post();
     }
 
@@ -4360,16 +4431,32 @@ impl App {
         self.feed_changed = Some(Instant::now());
     }
 
-    /// Esc on a linked post: its network's feed, as it was left.
+    /// Esc on a linked post: the feed it was opened from, else its
+    /// network's, as it was left.
     fn back_to_feed(&mut self) {
-        if let Some(network) = self
+        let Some((linked, came_from)) = self
             .feed
             .as_ref()
             .filter(|f| f.linked.is_some())
-            .map(|f| f.network)
-        {
-            self.open_feed(network);
-        }
+            .map(|f| (f.network, f.came_from))
+        else {
+            return;
+        };
+        // The feed it came from, while its row is still listed (its network
+        // may have been logged out of since); that row is the one selected.
+        let came_back = came_from.and_then(|network| {
+            let row = chats::feed_id(network).filter(|&row| self.chats.get(row).is_some())?;
+            Some((network, row))
+        });
+        let network = match came_back {
+            Some((network, row)) => {
+                self.chats.reveal(row);
+                self.selected = Some(row);
+                network
+            }
+            None => linked,
+        };
+        self.open_feed(network);
     }
 
     /// A key in the feed's pane, before the keys every pane has. False if
@@ -4404,7 +4491,7 @@ impl App {
             KeyCode::Char(',') => self.seek_video(-player::SEEK_STEP),
             KeyCode::Char('.') => self.seek_video(player::SEEK_STEP),
             KeyCode::Char('o') => self.open_post_outside(),
-            KeyCode::Char('y') => self.copy_post_link(),
+            KeyCode::Char('y') => self.copy_post(),
             KeyCode::Char('r') => self.reload_feed(),
             KeyCode::Char('f') => self.full_screen_video(),
             KeyCode::Char('c') => self.toggle_comments(),
@@ -4448,7 +4535,10 @@ impl App {
             return;
         };
         if feed.step_item(step) {
-            self.stop_video();
+            // A comment's video, playing in the pane beside, plays on.
+            if self.playing.as_ref().is_some_and(|p| p.comment.is_none()) {
+                self.stop_video();
+            }
         } else if feed.selected_post().is_some_and(|p| p.media.len() < 2) {
             self.status = Some("This post has one photo or video".into());
         }
@@ -4617,60 +4707,89 @@ impl App {
         self.load_more_feed();
     }
 
-    /// Enter on a post: its photo in the viewer; its video over the post
-    /// inside Pepper, or in the system's player anywhere else; on a Threads
-    /// post with no photo or video but a link's card, the link, as a chat's
-    /// links open.
+    /// Enter on a post: what it has to open, at once if there's one, else
+    /// in a menu: the photo shown (in the viewer) or video (over the post
+    /// inside Pepper, or in the system's player anywhere else), then on
+    /// Threads the post it quotes and its link's card, as a chat's links
+    /// open: a link to an Instagram or Threads post here, in the feed's
+    /// place, any other in the browser.
     fn open_feed_item(&mut self) {
         let Some(feed) = self.feed.as_ref() else {
             return;
         };
         let network = feed.network;
-        let card = feed
-            .selected_post()
-            .filter(|p| p.media.is_empty())
-            .and_then(|p| p.link.as_ref())
-            .map(|card| Link::from(card.url.as_str()));
-        let Some((post, item)) = feed.shown_item() else {
-            match card {
-                Some(link)
-                    if !Self::feed_just_changed(
-                        &mut self.feed_changed,
-                        &mut self.status,
-                        "Enter",
-                    ) =>
-                {
-                    self.open_link_outside(link)
-                }
-                Some(_) => {}
-                None => self.status = Some("Nothing to open in this post".into()),
+        let mut targets = Vec::new();
+        let mut unopenable = None;
+        if let Some((post, item)) = feed.shown_item() {
+            match item.file {
+                Some(_) => targets.push(Target::Media {
+                    post_id: post.id,
+                    comment: None,
+                    item: item.clone(),
+                }),
+                None => unopenable = Some(cant_open(item, network)),
             }
+        }
+        if let Some(post) = feed.selected_post() {
+            targets.extend(post_links(post).map(|url| Target::Link(Link::from(url))));
+        }
+        if targets.is_empty() {
+            self.status = Some(unopenable.unwrap_or_else(|| "Nothing to open in this post".into()));
             return;
-        };
+        }
         // The posts were replaced a moment ago, maybe just as the key went
         // down: the one under the cursor isn't what the user meant to open.
         if Self::feed_just_changed(&mut self.feed_changed, &mut self.status, "Enter") {
             return;
         }
-        let Some(file) = item.file.clone() else {
-            self.status = Some(match item.video {
-                true => format!(
-                    "This video can't be played here: o opens it on {}",
-                    network.site()
-                ),
-                false => "This post can't be opened here".into(),
-            });
+        self.open_or_ask(targets, unopenable);
+    }
+
+    /// Enter's targets: opened at once if there's one, else asked about in
+    /// a menu. When the photo or video shown can't be opened, which is
+    /// likely what Enter was for, it says why and asks before opening
+    /// anything else in its place, however few.
+    fn open_or_ask(&mut self, targets: Vec<Target>, unopenable: Option<String>) {
+        match unopenable {
+            Some(why) => {
+                self.status = Some(why);
+                self.show_menu(None, MenuAction::Open, targets);
+            }
+            None => self.open_or_pick(None, MenuAction::Open, targets),
+        }
+    }
+
+    /// Feed post `post_id`'s photo in the viewer, or its video played (its
+    /// `comment`'s, if it's a comment's), as Enter opens them.
+    fn open_media(&mut self, post_id: i64, comment: Option<i64>, item: feed::Item) {
+        let Some(network) = self.feed.as_ref().map(|f| f.network) else {
             return;
         };
-        let (post_id, audio) = (post.id, item.audio);
-        if !item.video {
-            self.photo_view = feed_photo(network, post_id, item);
+        let Some(file) = item.file.clone() else {
+            self.status = Some(cant_open(&item, network));
             return;
+        };
+        match item.video {
+            false => self.photo_view = feed_photo(network, post_id, comment, &item),
+            true => self.play_video(post_id, comment, file, item.audio),
         }
+    }
+
+    /// Plays video `file` of post `post_id` (of its `comment`, if it's a
+    /// comment's), with its sound `audio` when that's a file of its own:
+    /// inside Pepper over its picture, or in the system's player anywhere
+    /// else. The one playing already pauses or plays on.
+    fn play_video(
+        &mut self,
+        post_id: i64,
+        comment: Option<i64>,
+        file: MediaFile,
+        audio: Option<i32>,
+    ) {
         if self
             .playing
             .as_ref()
-            .is_some_and(|p| p.post_id == post_id && p.file_id == file.id)
+            .is_some_and(|p| p.post_id == post_id && p.comment == comment && p.file_id == file.id)
         {
             self.pause_video();
             return;
@@ -4688,6 +4807,7 @@ impl App {
         self.stop_video();
         self.playing = Some(Playing {
             post_id,
+            comment,
             file_id: file.id,
             token,
             video: None,
@@ -4704,6 +4824,108 @@ impl App {
         if let Some(audio) = audio {
             self.meta.download(audio);
         }
+    }
+
+    /// `v`: the selected comment's photo in the viewer, or its video over
+    /// its picture inside Pepper (in the system's player anywhere else).
+    fn open_comment_item(&mut self) {
+        let Some(comments) = self.comments.as_ref() else {
+            return;
+        };
+        let Some(comment) = comments.selected_comment() else {
+            return;
+        };
+        let Some(item) = comments.shown_item() else {
+            self.status = Some(format!("This {} has no photo or video", comments.one()));
+            return;
+        };
+        let (post_id, comment_id, item) = (comments.post_id, comment.id, item.clone());
+        self.open_media(post_id, Some(comment_id), item);
+    }
+
+    /// Enter in the comments pane: what the selected comment has, at once if
+    /// there's one thing, else in a menu: its replies shown or hidden (or
+    /// more of its comment's), and its photo or video.
+    fn open_comment(&mut self) {
+        let Some(network) = self.feed.as_ref().map(|f| f.network) else {
+            return;
+        };
+        let Some(comments) = self.comments.as_ref() else {
+            return;
+        };
+        let Some(comment) = comments.selected_comment() else {
+            if comments.loading.is_some() {
+                self.status = Some("Still loading: press Enter again in a moment".into());
+            }
+            return;
+        };
+        let mut targets: Vec<Target> = comments
+            .replies_action()
+            .map(Target::Replies)
+            .into_iter()
+            .collect();
+        let mut unopenable = None;
+        if let Some(item) = comments.shown_item() {
+            match item.file {
+                Some(_) => targets.push(Target::Media {
+                    post_id: comments.post_id,
+                    comment: Some(comment.id),
+                    item: item.clone(),
+                }),
+                None => unopenable = Some(cant_open(item, network)),
+            }
+        }
+        if targets.is_empty() {
+            self.status = Some(
+                unopenable.unwrap_or_else(|| format!("Nothing to open in this {}", comments.one())),
+            );
+            return;
+        }
+        self.open_or_ask(targets, unopenable);
+    }
+
+    /// The selected comment's replies shown or hidden, or more of its
+    /// comment's: one page at a time, as the helper takes them.
+    fn comment_replies(&mut self) {
+        let picture = self.comments_picture();
+        let Some(comments) = self.comments.as_mut() else {
+            return;
+        };
+        if comments.loading.is_some() {
+            self.status = Some("Still loading: press Enter again in a moment".into());
+            return;
+        }
+        if let Replies::Load { of, more } = comments.enter()
+            && let Some(load) = comments.start_load(Some(of), more)
+        {
+            comments.request =
+                Some(
+                    self.meta
+                        .load_comments(comments.post_id, Some(of), more, picture, load),
+                );
+        }
+    }
+
+    /// `y` in the comments pane: the selected comment's text, or its photo
+    /// or video; a menu asks which when it has both.
+    fn copy_comment(&mut self) {
+        let Some(comments) = self.comments.as_ref() else {
+            return;
+        };
+        let Some(comment) = comments.selected_comment() else {
+            return;
+        };
+        let mut targets = Vec::new();
+        if !comment.text.is_empty() {
+            targets.push(Target::Text(comment.text.clone(), comments.text_label()));
+        }
+        let file = comments.shown_item().and_then(|item| item.file.clone());
+        targets.extend(file.map(Target::File));
+        if targets.is_empty() {
+            self.status = Some(format!("Nothing to copy in this {}", comments.one()));
+            return;
+        }
+        self.open_or_pick(None, MenuAction::Copy, targets);
     }
 
     /// The posts were replaced a moment ago, maybe just as `again` went
@@ -4739,7 +4961,7 @@ impl App {
                     self.stop_video();
                     self.close_comments();
                 }
-                if let Some(view) = feed_photo(network, post_id, &item) {
+                if let Some(view) = feed_photo(network, post_id, None, &item) {
                     self.photo_view = Some(view);
                 }
                 self.load_more_feed();
@@ -4763,12 +4985,26 @@ impl App {
         }
     }
 
-    /// `y`: copies the post's link.
-    fn copy_post_link(&mut self) {
-        match self.feed_link() {
-            Some(link) => self.copy_target(Target::Link(link)),
-            None => self.status = Some("This post has no link".into()),
+    /// `y`: what to copy of the post, at once if there's one thing, else in
+    /// a menu: its link, its text, the links of the post it quotes and of
+    /// its card, and its photo or video shown.
+    fn copy_post(&mut self) {
+        let mut targets: Vec<Target> = self.feed_link().map(Target::Link).into_iter().collect();
+        if let Some(feed) = self.feed.as_ref()
+            && let Some(post) = feed.selected_post()
+        {
+            if !post.caption.is_empty() {
+                targets.push(Target::Text(post.caption.clone(), "The post's text"));
+            }
+            targets.extend(post_links(post).map(|url| Target::Link(Link::from(url))));
+            let file = feed.shown_item().and_then(|(_, item)| item.file.clone());
+            targets.extend(file.map(Target::File));
         }
+        if targets.is_empty() {
+            self.status = Some("Nothing to copy in this post".into());
+            return;
+        }
+        self.open_or_pick(None, MenuAction::Copy, targets);
     }
 
     /// `c`: the selected post's comments (Threads' replies), in a pane on
@@ -4792,10 +5028,11 @@ impl App {
         };
         let mut comments = Comments::new(post.id, &author);
         if network == Network::Threads {
-            comments.what = "Replies";
+            comments = comments.of_replies();
         }
+        let picture = self.comments_picture();
         if let Some(load) = comments.start_load(None, false) {
-            comments.request = Some(self.meta.load_comments(post.id, None, false, load));
+            comments.request = Some(self.meta.load_comments(post.id, None, false, picture, load));
         }
         self.comments = Some(comments);
         self.comments_focus = true;
@@ -4808,6 +5045,65 @@ impl App {
             self.meta.cancel(request);
         }
         self.comments_focus = false;
+        // A menu about a post or a comment (no chat's message) is about
+        // what's going: its post replaced, or its comments closed.
+        if self.menu_message.is_none() {
+            self.menu = None;
+        }
+        // A comment's video goes with its comment.
+        if self.playing.as_ref().is_some_and(|p| p.comment.is_some()) {
+            self.stop_video();
+        }
+    }
+
+    /// The largest box, in pixels, a comment's picture is drawn in, for
+    /// `load_comments`, from the last frame's.
+    fn comments_picture(&self) -> Option<(u32, u32)> {
+        let [_, pane] = ui::comments::split(self.chat_area);
+        ui::comments::picture_box(pane, self.images.font_size())
+    }
+
+    /// `[` / `]` in the comments pane: the selected comment's photo or
+    /// video before or after.
+    fn step_comment_item(&mut self, step: isize) {
+        let Some(comments) = self.comments.as_mut() else {
+            return;
+        };
+        if comments.step_item(step) {
+            if self.playing.as_ref().is_some_and(|p| p.comment.is_some()) {
+                self.stop_video();
+            }
+        } else if let Some(comment) = comments.selected_comment().filter(|c| c.media.len() < 2) {
+            let what = comments.one();
+            self.status = Some(match comment.media.len() {
+                0 => format!("This {what} has no photo or video"),
+                _ => format!("This {what} has one photo or video"),
+            });
+        }
+    }
+
+    /// `f` in the comments pane: the video playing fills the window, or
+    /// goes back; with none, the selected comment's video plays filling
+    /// it, or else the post's.
+    fn full_screen_comment_video(&mut self) {
+        let video = self
+            .comments
+            .as_ref()
+            .and_then(|c| c.shown_item())
+            .is_some_and(|item| item.video);
+        // A reply's video playing, or none on the reply: the one playing,
+        // or the post's. The post's playing while the reply has one: the
+        // reply's takes its place.
+        let reply_playing = self.playing.as_ref().is_some_and(|p| p.comment.is_some());
+        if reply_playing || !video {
+            self.full_screen_video();
+            return;
+        }
+        self.open_comment_item();
+        // Only the reply's: one that can't play leaves the post's as it was.
+        if let Some(playing) = self.playing.as_mut().filter(|p| p.comment.is_some()) {
+            playing.full_screen = true;
+        }
     }
 
     /// A key in the comments pane, while it has the keys. False if it's one
@@ -4833,6 +5129,15 @@ impl App {
         };
         if let Some(delta) = motion {
             comments.move_cursor(delta);
+            // A comment's video is that comment's, as a post's is the post's.
+            let on = comments.selected_comment().map(|c| c.id);
+            if self
+                .playing
+                .as_ref()
+                .is_some_and(|p| p.comment.is_some() && p.comment != on)
+            {
+                self.stop_video();
+            }
             self.load_more_comments();
             return true;
         }
@@ -4840,26 +5145,11 @@ impl App {
             _ if ctrl => return false,
             // `gg`, as in every pane.
             KeyCode::Char('g') => self.pending_g = true,
-            // One page at a time, as the helper takes them.
-            KeyCode::Enter if comments.loading.is_some() => {
-                self.status = Some("Still loading: press Enter again in a moment".into());
-            }
-            KeyCode::Enter => {
-                if let Replies::Load { of, more } = comments.enter()
-                    && let Some(load) = comments.start_load(Some(of), more)
-                {
-                    comments.request =
-                        Some(
-                            self.meta
-                                .load_comments(comments.post_id, Some(of), more, load),
-                        );
-                }
-            }
-            KeyCode::Char('y') => {
-                if let Some(text) = comments.selected_comment().map(|c| c.text.clone()) {
-                    self.copy_target(Target::Text(text));
-                }
-            }
+            KeyCode::Enter => self.open_comment(),
+            KeyCode::Char('v') => self.open_comment_item(),
+            KeyCode::Char('[') | KeyCode::Left => self.step_comment_item(-1),
+            KeyCode::Char(']') | KeyCode::Right => self.step_comment_item(1),
+            KeyCode::Char('y') => self.copy_comment(),
             KeyCode::Char('o') => self.open_post_outside(),
             KeyCode::Char(' ') => self.pause_video(),
             KeyCode::Char('m') => self.mute_video(),
@@ -4867,7 +5157,7 @@ impl App {
             KeyCode::Char('.') => self.seek_video(player::SEEK_STEP),
             // The post is on the pane's left.
             KeyCode::Char('h') => self.comments_focus = false,
-            KeyCode::Char('f') => self.full_screen_video(),
+            KeyCode::Char('f') => self.full_screen_comment_video(),
             KeyCode::Esc | KeyCode::Char('c') => self.close_comments(),
             KeyCode::Char(c) if c == to_list => return false,
             KeyCode::Char('q' | '?' | ':' | 's') | KeyCode::Tab => return false,
@@ -4878,13 +5168,18 @@ impl App {
 
     /// The next page of top comments, once the cursor nears the last.
     fn load_more_comments(&mut self) {
+        let picture = self.comments_picture();
         let Some(comments) = self.comments.as_mut() else {
             return;
         };
         if comments.wants_more()
             && let Some(load) = comments.start_load(None, true)
         {
-            comments.request = Some(self.meta.load_comments(comments.post_id, None, true, load));
+            comments.request =
+                Some(
+                    self.meta
+                        .load_comments(comments.post_id, None, true, picture, load),
+                );
         }
     }
 
@@ -5055,17 +5350,19 @@ impl App {
             .feed
             .as_ref()
             .and_then(|f| f.shown_item())
-            .is_some_and(|(_, item)| item.video);
-        if !video {
+            .filter(|(_, item)| item.video)
+            .map(|(post, item)| (post.id, item.clone()));
+        let Some((post_id, item)) = video else {
             self.status = Some("No video here to play full screen".into());
             return;
-        }
+        };
         // As Enter asks again, but for `f`, so the second one fills the
         // window too.
         if Self::feed_just_changed(&mut self.feed_changed, &mut self.status, "f") {
             return;
         }
-        self.open_feed_item();
+        // The video itself, not a menu of what else the post has.
+        self.open_media(post_id, None, item);
         if let Some(playing) = self.playing.as_mut() {
             playing.full_screen = true;
         }
@@ -5109,8 +5406,34 @@ impl App {
     }
 }
 
-/// The viewer on a photo of `network`'s feed's post `post_id`.
-fn feed_photo(network: Network, post_id: i64, item: &feed::Item) -> Option<PhotoView> {
+/// Why a feed's photo or video with no file can't be opened.
+fn cant_open(item: &feed::Item, network: Network) -> String {
+    match item.video {
+        true => format!(
+            "This video can't be played here: o opens the post on {}",
+            network.site()
+        ),
+        false => "This photo can't be opened here".into(),
+    }
+}
+
+/// The links a Threads post points at besides its own: the post it quotes,
+/// then its link's card.
+fn post_links(post: &feed::Post) -> impl Iterator<Item = &str> {
+    let quoted = post.quoted.as_ref().and_then(|q| q.url.as_deref());
+    quoted
+        .into_iter()
+        .chain(post.link.as_ref().map(|card| card.url.as_str()))
+}
+
+/// The viewer on a photo of `network`'s feed's post `post_id`, or of its
+/// `comment`.
+fn feed_photo(
+    network: Network,
+    post_id: i64,
+    comment: Option<i64>,
+    item: &feed::Item,
+) -> Option<PhotoView> {
     let file = item.file.clone().filter(|_| !item.video)?;
     let (width, height) = item
         .still
@@ -5130,6 +5453,7 @@ fn feed_photo(network: Network, post_id: i64, item: &feed::Item) -> Option<Photo
         stand_in: item.still.clone().filter(|s| s.file_id != file.id),
         file,
         zoom: crate::viewer::FILLING,
+        comment,
     })
 }
 
@@ -8238,7 +8562,7 @@ mod tests {
             app.status
                 .as_ref()
                 .unwrap()
-                .contains("o opens it on instagram.com")
+                .contains("o opens the post on instagram.com")
         );
     }
 
@@ -8727,6 +9051,7 @@ mod tests {
         in_view_for(&mut app, 2);
         app.playing = Some(Playing {
             post_id: 2,
+            comment: None,
             file_id: 1,
             token: String::new(),
             video: None,
@@ -8892,7 +9217,7 @@ mod tests {
         );
         press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
         let comments = app.comments.as_ref().expect("the replies pane");
-        assert_eq!(comments.what, "Replies");
+        assert_eq!(comments.what(), "Replies");
         assert_eq!(sent_with(&app, "load_comments")[0]["post_id"], 1);
         let load = comments.loading.unwrap().0;
         app.on_meta(MetaEvent::Comments {
@@ -8920,6 +9245,399 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let confirm = app.confirm.as_ref().expect("asks before opening it");
         assert_eq!(confirm.site.as_deref(), Some("evil.example"));
+    }
+
+    #[test]
+    fn enter_on_a_threads_post_without_photos_shows_its_quote_or_its_cards_post_here() {
+        let mut app = test_app("threads-quote");
+        let none = KeyModifiers::NONE;
+        open_threads(&mut app);
+        instagram_in(&mut app);
+        threads_page(
+            &mut app,
+            vec![
+                thread(
+                    1,
+                    serde_json::json!({"quoted": {"id": 0, "author": {"username": "druxy.aries"},
+                        "caption": "the quoted words", "media": [],
+                        "url": "https://www.threads.com/@druxy.aries/post/QUOTE1"}}),
+                ),
+                thread(
+                    2,
+                    serde_json::json!({"link_preview": {
+                        "url": "https://www.instagram.com/reel/REEL2/", "title": "A reel"}}),
+                ),
+            ],
+            false,
+        );
+        app.feed_changed = None;
+        press(&mut app, KeyCode::Enter, none);
+        let linked = |app: &App| {
+            app.feed
+                .as_ref()
+                .and_then(|f| f.linked.as_ref())
+                .map(|l| (l.network, l.code.clone(), l.username.clone()))
+        };
+        assert_eq!(
+            linked(&app),
+            Some((
+                Network::Threads,
+                "QUOTE1".to_string(),
+                Some("druxy.aries".to_string())
+            ))
+        );
+        assert_eq!(sent_with(&app, "load_post")[0]["code"], "QUOTE1");
+        // Esc: For you, as it was left.
+        press(&mut app, KeyCode::Esc, none);
+        let feed = app.feed.as_ref().unwrap();
+        assert!(feed.linked.is_none() && feed.network == Network::Threads);
+        // A card of an Instagram post shows that post here, and Esc comes
+        // back to Threads, where it was opened, not to Instagram's feed.
+        press(&mut app, KeyCode::Char('j'), none);
+        press(&mut app, KeyCode::Enter, none);
+        assert!(app.confirm.is_none());
+        assert_eq!(
+            linked(&app),
+            Some((Network::Instagram, "REEL2".to_string(), None))
+        );
+        press(&mut app, KeyCode::Esc, none);
+        let feed = app.feed.as_ref().unwrap();
+        assert!(feed.linked.is_none() && feed.network == Network::Threads);
+        assert_eq!(feed.selected, 1, "on the post it was opened from");
+        assert_eq!(app.selected, Some(chats::THREADS_FEED), "its row, too");
+    }
+
+    #[test]
+    fn enter_and_y_on_a_post_with_several_things_ask_which_in_a_menu() {
+        let mut app = test_app("threads-menus");
+        let none = KeyModifiers::NONE;
+        open_threads(&mut app);
+        threads_page(
+            &mut app,
+            vec![thread(
+                1,
+                serde_json::json!({"caption": "look at this",
+                    "media": [{"kind": "photo", "file_id": 31, "width": 1080, "height": 1080}],
+                    "quoted": {"id": 0, "author": {"username": "druxy.aries"}, "caption": "q",
+                        "media": [], "url": "https://www.threads.com/@druxy.aries/post/QUOTE1"},
+                    "link_preview": {"url": "https://example.com/story", "title": "A story"}}),
+            )],
+            false,
+        );
+        app.feed_changed = None;
+        let labels = |app: &App| -> Vec<String> {
+            let menu = app.menu.as_ref().expect("a menu");
+            menu.targets.iter().map(|t| t.label().to_string()).collect()
+        };
+        press(&mut app, KeyCode::Enter, none);
+        assert_eq!(
+            labels(&app),
+            [
+                "Photo",
+                "https://www.threads.com/@druxy.aries/post/QUOTE1",
+                "https://example.com/story"
+            ]
+        );
+        assert!(app.photo_view.is_none(), "nothing opened yet");
+        // `2`: the quoted post, here.
+        press(&mut app, KeyCode::Char('2'), none);
+        let linked = app.feed.as_ref().and_then(|f| f.linked.as_ref());
+        assert_eq!(linked.map(|l| l.code.as_str()), Some("QUOTE1"));
+        press(&mut app, KeyCode::Esc, none);
+        // `y`: the post's link first, as `y` alone used to copy.
+        press(&mut app, KeyCode::Char('y'), none);
+        assert_eq!(
+            labels(&app),
+            [
+                "https://www.threads.com/@alice.example/post/ABC",
+                "The post's text",
+                "https://www.threads.com/@druxy.aries/post/QUOTE1",
+                "https://example.com/story",
+                "Photo"
+            ]
+        );
+        assert!(app.menu.as_ref().unwrap().action == MenuAction::Copy);
+        press(&mut app, KeyCode::Esc, none);
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn enter_on_a_video_that_cant_play_says_so_and_asks_before_opening_the_card() {
+        let mut app = test_app("threads-unplayable");
+        open_threads(&mut app);
+        threads_page(
+            &mut app,
+            vec![thread(
+                1,
+                serde_json::json!({"media": [{"kind": "video", "file_id": 0,
+                    "thumbnail": {"file_id": 8, "width": 720, "height": 1280}}],
+                    "link_preview": {"url": "https://example.com/story", "title": "A story"}}),
+            )],
+            false,
+        );
+        app.feed_changed = None;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap()
+                .contains("can't be played here")
+        );
+        let menu = app.menu.as_ref().expect("asks, though there's one thing");
+        assert_eq!(menu.targets.len(), 1);
+        assert!(opened_link(&app).is_none());
+    }
+
+    #[test]
+    fn f_on_a_reply_with_a_video_fills_the_window_with_it_in_place_of_the_posts() {
+        let mut app = test_app("threads-reply-full");
+        let none = KeyModifiers::NONE;
+        app.pepper = Some(Pepper {
+            port: "x.1".into(),
+            play: "/nonexistent/pepper-play".into(),
+        });
+        open_threads(&mut app);
+        threads_page(&mut app, vec![video_post(1)], false);
+        app.feed_changed = None;
+        press(&mut app, KeyCode::Enter, none);
+        assert_eq!(app.playing.as_ref().map(|p| p.comment), Some(None));
+        // The post's own video filling the window: the post stays in view.
+        let left = |app: &mut App| app.feed.as_mut().unwrap().take_views().len();
+        app.playing.as_mut().unwrap().full_screen = true;
+        in_view_for(&mut app, 2);
+        app.note_feed_views();
+        assert_eq!(left(&mut app), 0);
+        app.playing.as_mut().unwrap().full_screen = false;
+        press(&mut app, KeyCode::Char('c'), none);
+        comments_page(
+            &mut app,
+            vec![comment(
+                5,
+                serde_json::json!({"media": [{"kind": "video", "file_id": 41, "duration": 3,
+                    "thumbnail": {"file_id": 42, "width": 720, "height": 1280}}]}),
+            )],
+            false,
+        );
+        press(&mut app, KeyCode::Char('f'), none);
+        let playing = app.playing.as_ref().expect("the reply's video");
+        assert_eq!((playing.comment, playing.file_id), (Some(5), 41));
+        assert!(playing.full_screen);
+        // A reply's filling it hides the post: it left view.
+        app.feed.as_mut().unwrap().drawn = vec![1];
+        app.note_feed_views();
+        assert_eq!(left(&mut app), 1);
+    }
+
+    #[test]
+    fn a_post_menu_goes_when_a_fresh_page_takes_the_posts_place() {
+        let mut app = test_app("threads-menu-fresh");
+        open_threads(&mut app);
+        let post = thread(
+            1,
+            serde_json::json!({"media": [{"kind": "photo", "file_id": 31}],
+                "link_preview": {"url": "https://example.com/story", "title": "A story"}}),
+        );
+        threads_page(&mut app, vec![post], false);
+        app.feed_changed = None;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.menu.is_some());
+        let load = app.feed.as_mut().unwrap().start_load(true).unwrap();
+        app.on_meta(MetaEvent::Feed {
+            network: Network::Threads,
+            load,
+            page: Ok((vec![thread(2, serde_json::json!({}))], false)),
+        });
+        assert!(app.menu.is_none(), "it listed a post that's gone");
+    }
+
+    #[test]
+    fn the_viewer_on_a_posts_photo_goes_through_the_feed_though_a_reply_shares_it() {
+        let mut app = test_app("threads-shared-photo");
+        let none = KeyModifiers::NONE;
+        open_threads(&mut app);
+        let photo = |file: i32| serde_json::json!({"kind": "photo", "file_id": file});
+        threads_page(
+            &mut app,
+            vec![
+                thread(1, serde_json::json!({"media": [photo(31)]})),
+                thread(2, serde_json::json!({"media": [photo(32)]})),
+            ],
+            false,
+        );
+        app.feed_changed = None;
+        press(&mut app, KeyCode::Char('c'), none);
+        comments_page(
+            &mut app,
+            vec![comment(
+                5,
+                serde_json::json!({"media": [photo(31), photo(33)]}),
+            )],
+            false,
+        );
+        press(&mut app, KeyCode::Char('h'), none);
+        press(&mut app, KeyCode::Enter, none);
+        let shown = |app: &App| app.photo_view.as_ref().map(|v| v.photo.file_id);
+        assert_eq!(shown(&app), Some(31));
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!(shown(&app), Some(32), "the next post's, not the reply's");
+    }
+
+    #[test]
+    fn f_on_a_reply_whose_video_cant_play_leaves_the_posts_where_it_is() {
+        let mut app = test_app("threads-reply-unplayable");
+        let none = KeyModifiers::NONE;
+        app.pepper = Some(Pepper {
+            port: "x.1".into(),
+            play: "/nonexistent/pepper-play".into(),
+        });
+        open_threads(&mut app);
+        threads_page(&mut app, vec![video_post(1)], false);
+        app.feed_changed = None;
+        press(&mut app, KeyCode::Enter, none);
+        press(&mut app, KeyCode::Char('c'), none);
+        comments_page(
+            &mut app,
+            vec![comment(
+                5,
+                serde_json::json!({"media": [{"kind": "video", "file_id": 0,
+                    "thumbnail": {"file_id": 42, "width": 720, "height": 1280}}]}),
+            )],
+            false,
+        );
+        press(&mut app, KeyCode::Char('f'), none);
+        let playing = app.playing.as_ref().expect("the post's, still");
+        assert_eq!((playing.comment, playing.full_screen), (None, false));
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap()
+                .contains("can't be played here")
+        );
+    }
+
+    #[test]
+    fn enter_and_y_on_a_reply_with_replies_and_a_photo_ask_which() {
+        let mut app = test_app("threads-reply-menus");
+        let none = KeyModifiers::NONE;
+        open_threads(&mut app);
+        threads_page(&mut app, vec![thread(1, serde_json::json!({}))], false);
+        press(&mut app, KeyCode::Char('c'), none);
+        comments_page(
+            &mut app,
+            vec![comment(
+                5,
+                serde_json::json!({"replies": 2, "attachment": "photo",
+                    "media": [{"kind": "photo", "file_id": 31, "width": 1080, "height": 1080}]}),
+            )],
+            false,
+        );
+        press(&mut app, KeyCode::Enter, none);
+        let labels: Vec<&str> = app
+            .menu
+            .as_ref()
+            .expect("a menu")
+            .targets
+            .iter()
+            .map(|t| t.label())
+            .collect();
+        assert_eq!(labels, ["View 2 replies", "Photo"]);
+        // `1`: its replies, asked for.
+        press(&mut app, KeyCode::Char('1'), none);
+        let asked = sent_with(&app, "load_comments");
+        assert_eq!(asked.last().unwrap()["replies_of"], 5);
+        press(&mut app, KeyCode::Char('y'), none);
+        let labels: Vec<&str> = app
+            .menu
+            .as_ref()
+            .expect("a menu")
+            .targets
+            .iter()
+            .map(|t| t.label())
+            .collect();
+        assert_eq!(labels, ["The reply's text", "Photo"]);
+    }
+
+    #[test]
+    fn a_replys_photos_and_video_show_in_its_pane_and_open_from_there() {
+        let mut app = test_app("threads-reply-media");
+        let none = KeyModifiers::NONE;
+        app.settings.smooth_scrolling = false;
+        app.pepper = Some(Pepper {
+            port: "x.1".into(),
+            play: "/nonexistent/pepper-play".into(),
+        });
+        open_threads(&mut app);
+        threads_page(&mut app, vec![thread(1, serde_json::json!({}))], false);
+        screen_of(&mut app, 160);
+        press(&mut app, KeyCode::Char('c'), none);
+        // The pane's pictures are asked for no bigger than it draws them.
+        let asked = &sent_with(&app, "load_comments")[0];
+        assert!(asked["width"].as_u64().is_some_and(|w| w > 0), "{asked}");
+        assert!(asked["height"].as_u64().is_some_and(|h| h > 0), "{asked}");
+        let photo = |file: i32| {
+            serde_json::json!({"kind": "photo", "file_id": file, "width": 1080, "height": 1080,
+                "thumbnail": {"file_id": file + 100, "width": 540, "height": 540}})
+        };
+        comments_page(
+            &mut app,
+            vec![
+                comment(
+                    5,
+                    serde_json::json!({"attachment": "carousel", "media": [photo(31), photo(32)]}),
+                ),
+                comment(
+                    6,
+                    serde_json::json!({"attachment": "video", "media": [{"kind": "video",
+                        "file_id": 41, "duration": 15, "width": 720, "height": 1280,
+                        "mime": "video/mp4",
+                        "thumbnail": {"file_id": 42, "width": 720, "height": 1280}}]}),
+                ),
+            ],
+            false,
+        );
+        let rows = screen_of(&mut app, 160);
+        assert!(rows.iter().any(|r| r.contains("1/2")), "{rows:#?}");
+        assert!(
+            !rows.iter().any(|r| r.contains("[Photos and videos]")),
+            "drawn, not only named"
+        );
+        // Enter on a reply with no replies: its photo, and `l` in the viewer
+        // the reply's next one, not a post's.
+        press(&mut app, KeyCode::Enter, none);
+        let shown = |app: &App| app.photo_view.as_ref().map(|v| v.photo.file_id);
+        assert_eq!(shown(&app), Some(31));
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!(shown(&app), Some(32));
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!(shown(&app), Some(32), "the reply's last");
+        assert!(app.comments.is_some() && app.feed.as_ref().unwrap().selected == 0);
+        press(&mut app, KeyCode::Esc, none);
+        assert!(screen_of(&mut app, 160).iter().any(|r| r.contains("2/2")));
+        press(&mut app, KeyCode::Char('['), none);
+        assert!(screen_of(&mut app, 160).iter().any(|r| r.contains("1/2")));
+        // `v` on the next one's video: it plays over its picture, in the pane.
+        press(&mut app, KeyCode::Char('j'), none);
+        press(&mut app, KeyCode::Char('v'), none);
+        let playing = app.playing.as_mut().expect("its video");
+        assert_eq!(
+            (playing.post_id, playing.comment, playing.file_id),
+            (1, Some(6), 41)
+        );
+        let token = playing.token.clone();
+        playing.player = Some(Player::pretend(&token, Path::new("/data/41.mp4"), None, 1));
+        assert!(
+            sent_with(&app, "download")
+                .iter()
+                .any(|d| d["file_id"] == 41)
+        );
+        let rows = screen_of(&mut app, 160);
+        let area = app.video_box.expect("over its picture");
+        let pane = rows[0].find("Replies ·").expect("the pane's title");
+        assert!(usize::from(area.x) > rows[0][..pane].chars().count());
+        assert_eq!(app.video_placement(), pepper::place(&token, area));
+        // Another reply: it stops.
+        press(&mut app, KeyCode::Char('k'), none);
+        assert!(app.playing.is_none());
     }
 
     /// A message from someone else in the open chat, settled under the

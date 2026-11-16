@@ -55,7 +55,7 @@ fn lock_spans(colors: &Colors) -> [Span<'static>; 2] {
 }
 
 mod chat_list;
-mod comments;
+pub(crate) mod comments;
 pub(crate) mod feed;
 mod help;
 mod messages;
@@ -712,9 +712,11 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
                         && !popup_over_chat
                         && !full_screen)
                         .then_some(now),
+                    // The post's own video; a comment's plays in its pane.
                     playing: app
                         .playing
                         .as_ref()
+                        .filter(|p| p.comment.is_none())
                         .map(|p| (p.post_id, p.file_id, p.label())),
                     progress: app
                         .playing
@@ -728,8 +730,25 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
                     _ => feed::draw(frame, feed_area, view, &mut app.images, colors),
                 };
                 if let (Some(area), Some(comments)) = (comments_area, app.comments.as_mut()) {
-                    let focused = app.focus == Focus::Messages && in_comments;
-                    comments::draw(frame, area, comments, focused, colors);
+                    let playing = app
+                        .playing
+                        .as_ref()
+                        .and_then(|p| Some((p.comment?, p.file_id, p.label())));
+                    let view = comments::View {
+                        comments,
+                        focused: app.focus == Focus::Messages && in_comments,
+                        covered: popup_over_chat || full_screen,
+                        playing,
+                        progress: app
+                            .playing
+                            .as_ref()
+                            .and_then(|p| Some((p.position?, p.duration?))),
+                    };
+                    let video = comments::draw(frame, area, view, &mut app.images, colors);
+                    // A comment's video shows over its picture in the pane.
+                    if playing.is_some() {
+                        app.video_box = video;
+                    }
                 }
             }
             None => frame.render_widget(
@@ -745,12 +764,16 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         app.video_box = None;
     }
     if full_screen && let Some(playing) = app.playing.as_ref() {
+        let is_it =
+            |item: &&crate::feed::Item| item.file.as_ref().is_some_and(|f| f.id == playing.file_id);
+        // The post's, or a comment's.
         let item = app
             .feed
             .as_ref()
             .and_then(|f| f.shown_item())
             .map(|(_, item)| item)
-            .filter(|item| item.file.as_ref().is_some_and(|f| f.id == playing.file_id));
+            .filter(is_it)
+            .or_else(|| app.comments.as_ref()?.shown_item().filter(is_it));
         let shown = feed::FullScreen {
             item,
             label: playing.label(),
@@ -1622,7 +1645,7 @@ fn draw_menu(frame: &mut Frame, area: Rect, menu: &PickMenu, colors: &Colors) {
         .iter()
         .map(|t| match t {
             // The label, then how the message starts.
-            Target::Text(text) => t.label().width() + 2 + one_line(text).width(),
+            Target::Text(text, _) => t.label().width() + 2 + one_line(text).width(),
             _ => t.label().width(),
         })
         .max()
@@ -1673,7 +1696,7 @@ fn draw_menu(frame: &mut Frame, area: Rect, menu: &PickMenu, colors: &Colors) {
                 Span::from(shown),
             ];
             // The whole message is easier to recognize by how it starts.
-            if let Target::Text(text) = target {
+            if let Target::Text(text, _) = target {
                 let room = text_width.saturating_sub(label.width() + 2);
                 line.push(
                     Span::from(format!("  {}", truncate(&one_line(text), room))).fg(colors.subtle),
@@ -2207,9 +2230,22 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `m` mute · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
         ),
+        // Instagram's comments have no photos or videos here.
+        Focus::Messages
+            if app.comments_focus
+                && app
+                    .comments
+                    .as_ref()
+                    .is_some_and(|c| c.what() == "Comments") =>
+        {
+            (
+                normal,
+                "  `j/k` move · `Enter` show or hide replies · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `g/G` first/last · `c` or `Esc` close",
+            )
+        }
         Focus::Messages if app.comments.is_some() && app.comments_focus => (
             normal,
-            "  `j/k` move · `Enter` show or hide replies · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `g/G` first/last · `c` or `Esc` close",
+            "  `j/k` move · `Enter` replies, photo or video · `v` photo or video · `[ ]` its photos · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `g/G` first/last · `c` or `Esc` close",
         ),
         Focus::Messages if app.feed.is_some() && app.comments.is_some() => (
             normal,
@@ -2221,7 +2257,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         ),
         Focus::Messages if app.feed.as_ref().is_some_and(|f| f.linked.is_some()) => (
             normal,
-            "  `Esc` on to the feed · `Enter` photo, video or link · `f` video full screen · `[ ]` photos · `c` comments · `o` open on the website · `y` copy link · `r` reload · `Ctrl-o` back · `?` help · `q` quit",
+            "  `Esc` on to the feed · `Enter` photo, video or link · `f` video full screen · `[ ]` photos · `c` comments · `o` open on the website · `y` copy · `r` reload · `Ctrl-o` back · `?` help · `q` quit",
         ),
         Focus::Messages
             if app
@@ -2231,12 +2267,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         {
             (
                 normal,
-                "  `j/k` next/previous post · `[ ]` photos · `Enter` photo, video or link · `f` video full screen · `c` replies · `:following` / `:for-you` feeds · `o` open on threads.com · `y` copy link · `r` reload · `gg/G` top/bottom · `h` back · `?` help · `q` quit",
+                "  `j/k` next/previous post · `[ ]` photos · `Enter` photo, video or link · `f` video full screen · `c` replies · `:following` / `:for-you` feeds · `o` open on threads.com · `y` copy · `r` reload · `gg/G` top/bottom · `h` back · `?` help · `q` quit",
             )
         }
         Focus::Messages if app.feed.is_some() => (
             normal,
-            "  `j/k` next/previous post · `[ ]` carousel · `Enter` photo or video · `f` video full screen · `o` open on instagram.com · `y` copy link · `r` reload · `gg/G` top/bottom · `h` back · `s` find anyone · `:` commands · `?` help · `q` quit",
+            "  `j/k` next/previous post · `[ ]` carousel · `Enter` photo or video · `f` video full screen · `o` open on instagram.com · `y` copy · `r` reload · `gg/G` top/bottom · `h` back · `s` find anyone · `:` commands · `?` help · `q` quit",
         ),
         Focus::Messages if editing => (
             normal,
@@ -2565,7 +2601,7 @@ mod tests {
         let menu = PickMenu {
             action: MenuAction::Copy,
             targets: vec![
-                Target::Text("look at\nthis https://x.dev".into()),
+                Target::Text("look at\nthis https://x.dev".into(), "Whole message"),
                 Target::Link("https://x.dev".into()),
                 Target::File(MediaFile {
                     id: 1,

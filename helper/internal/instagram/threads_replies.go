@@ -31,8 +31,8 @@ var _ backend.Commenter = (*Threads)(nil)
 
 // LoadComments is a page of post postID's replies, or of reply repliesOf's
 // replies; more goes on from the last page given, else it's the first page
-// again.
-func (t *Threads) LoadComments(ctx context.Context, postID, repliesOf int64, more bool) ([]proto.Comment, bool, error) {
+// again. A reply's photos and videos are picked for box, as the feed's are.
+func (t *Threads) LoadComments(ctx context.Context, postID, repliesOf int64, more bool, box backend.Box) ([]proto.Comment, bool, error) {
 	_, epoch, err := t.current(ctx)
 	if err != nil {
 		return nil, false, err
@@ -83,8 +83,11 @@ func (t *Threads) LoadComments(ctx context.Context, postID, repliesOf int64, mor
 	list.started, list.cursor = true, cursor
 	list.more = next && cursor != ""
 	out := []proto.Comment{}
+	fs := feedFiles{t.d.Files, proto.Threads}
+	// The videos' counts are the feed's lines; replies' aren't logged.
+	st := feedStats{threads: true}
 	for i := range replies {
-		if c, ok := f.replyComment(postID, repliesOf, &replies[i]); ok {
+		if c, ok := f.replyComment(fs, postID, repliesOf, &replies[i], box, &st); ok {
 			out = append(out, c)
 		}
 	}
@@ -139,9 +142,10 @@ func parseReplies(data []byte) (replies []threadsMedia, cursor string, more bool
 }
 
 // replyComment is the protocol's comment of a reply on post postID (to reply
-// repliesOf, or to the post), with its id for the run; false for one
+// repliesOf, or to the post), with its id for the run and its photos and
+// videos registered as Threads' files, picked for box; false for one
 // without an id or an author; f.mu is held.
-func (f *threadsFeed) replyComment(postID, repliesOf int64, m *threadsMedia) (proto.Comment, bool) {
+func (f *threadsFeed) replyComment(fs feedFiles, postID, repliesOf int64, m *threadsMedia, box backend.Box, st *feedStats) (proto.Comment, bool) {
 	pk := mediaPK(&m.feedMedia)
 	if pk == "" || (m.User.Username == "" && m.User.FullName == "") || bool(m.Info.Unavailable) {
 		return proto.Comment{}, false
@@ -181,5 +185,6 @@ func (f *threadsFeed) replyComment(postID, repliesOf int64, m *threadsMedia) (pr
 	case 8:
 		c.Attachment = proto.AttachCarousel
 	}
+	c.Media = fs.postMedia(m, box, st)
 	return c, true
 }

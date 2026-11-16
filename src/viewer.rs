@@ -30,6 +30,9 @@ pub struct PhotoView {
     /// The size it's shown at, in [`SIZES`]: [`FILLING`] until `j` or `k`
     /// picks another.
     pub zoom: usize,
+    /// On a feed: the comment on post `message_id` it's from, whose photos
+    /// `h` / `l` go through instead of the feed's.
+    pub comment: Option<i64>,
 }
 
 impl PhotoView {
@@ -48,6 +51,7 @@ impl PhotoView {
             photo,
             file,
             zoom: FILLING,
+            comment: None,
         })
     }
 
@@ -98,6 +102,7 @@ mod tests {
                 photo: true,
             },
             zoom: FILLING,
+            comment: None,
         }
     }
 

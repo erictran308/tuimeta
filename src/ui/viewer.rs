@@ -219,6 +219,7 @@ mod tests {
                 photo: true,
             },
             zoom: crate::viewer::FILLING,
+            comment: None,
         };
         assert!(title(&mut view, &mut images).contains("Photo · 100% · loading…"));
 

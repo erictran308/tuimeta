@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 use crate::config;
 
 /// The protocol version this build speaks; the helper says its own first.
-const PROTOCOL_VERSION: u32 = 9;
+const PROTOCOL_VERSION: u32 = 10;
 /// How long the helper may take to say hello before it counts as broken.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest line read from the helper, twice what it writes at most. A
@@ -450,9 +450,13 @@ pub struct CommentInfo {
     #[serde(default, deserialize_with = "lenient")]
     pub reply_to: Option<i64>,
     /// Threads: what the reply holds besides its text (`photo`, `video`,
-    /// `carousel`), only named.
+    /// `carousel`), named.
     #[serde(default, deserialize_with = "lenient")]
     pub attachment: Option<String>,
+    /// Threads: the reply's photos and videos, as a post's. One that
+    /// doesn't read costs only itself.
+    #[serde(default, deserialize_with = "lenient_list")]
+    pub media: Vec<Media>,
 }
 
 /// The items of a list that read, the others left out.
@@ -1122,18 +1126,24 @@ impl Meta {
     }
 
     /// Asks for a page of a feed post's comments, or of a comment's replies
-    /// (`replies_of`): the first, or with `more` the next. Answered by
+    /// (`replies_of`): the first, or with `more` the next. `picture` is the
+    /// largest box, in pixels, a comment's picture is drawn in. Answered by
     /// [`MetaEvent::Comments`] numbered `load`; returns the request's id.
     pub fn load_comments(
         &self,
         post_id: i64,
         replies_of: Option<i64>,
         more: bool,
+        picture: Option<(u32, u32)>,
         load: u64,
     ) -> u64 {
         let mut params = json!({"post_id": post_id, "more": more});
         if let Some(id) = replies_of {
             params["replies_of"] = id.into();
+        }
+        if let Some((width, height)) = picture {
+            params["width"] = width.into();
+            params["height"] = height.into();
         }
         self.then("load_comments", params, move |answer| {
             let page = answer.map(|mut result| {
@@ -1785,7 +1795,7 @@ mod tests {
             .iter()
             .find(|p| p.comments.unwrap_or(0) > 10)
             .expect("a post with more than a page of comments");
-        meta.load_comments(post.id, None, false, 4);
+        meta.load_comments(post.id, None, false, None, 4);
         let (first, more) = next(&mut rx, |e| match e {
             MetaEvent::Comments { load: 4, page, .. } => Some(page.expect("a page")),
             _ => None,
@@ -1799,7 +1809,7 @@ mod tests {
                 .iter()
                 .all(|c| !c.text.is_empty() && c.reply_to.is_none())
         );
-        meta.load_comments(post.id, None, true, 5);
+        meta.load_comments(post.id, None, true, None, 5);
         let (second, _) = next(&mut rx, |e| match e {
             MetaEvent::Comments { load: 5, page, .. } => Some(page.expect("a page")),
             _ => None,
@@ -1811,7 +1821,7 @@ mod tests {
             .chain(&second)
             .find(|c| c.replies > 0)
             .expect("a comment with replies");
-        meta.load_comments(post.id, Some(parent.id), false, 6);
+        meta.load_comments(post.id, Some(parent.id), false, None, 6);
         let (replies, _) = next(&mut rx, |e| match e {
             MetaEvent::Comments { load: 6, page, .. } => Some(page.expect("a page")),
             _ => None,
@@ -1819,7 +1829,7 @@ mod tests {
         .await;
         assert!(!replies.is_empty());
         assert!(replies.iter().all(|r| r.reply_to == Some(parent.id)));
-        meta.load_comments(post.id, Some(999_999), false, 7);
+        meta.load_comments(post.id, Some(999_999), false, None, 7);
         let unknown = next(&mut rx, |e| match e {
             MetaEvent::Comments { load: 7, page, .. } => Some(page),
             _ => None,
@@ -1906,13 +1916,19 @@ mod tests {
             .chain(&threads)
             .find(|p| p.comments.unwrap_or(0) > 0)
             .expect("a post with replies");
-        meta.load_comments(replied.id, None, false, 8);
+        meta.load_comments(replied.id, None, false, Some((540, 400)), 8);
         let (replies, _) = next(&mut rx, |e| match e {
             MetaEvent::Comments { load: 8, page, .. } => Some(page.expect("a page")),
             _ => None,
         })
         .await;
         assert!(!replies.is_empty());
+        // What a reply holds comes as files, not only named.
+        assert!(
+            replies
+                .iter()
+                .all(|r| r.attachment.is_none() || !r.media.is_empty())
+        );
         // A post opened by its link: the feed's own, with its id.
         let linked = &threads[3];
         let code = linked.url.rsplit('/').next().unwrap();
@@ -2065,15 +2081,16 @@ mod tests {
 
     #[test]
     fn only_a_helper_speaking_this_protocol_is_used() {
-        check_hello(br#"{"event":"hello","version":9,"helper":"0.1.0"}"#).unwrap();
-        let newer = check_hello(br#"{"event":"hello","version":10}"#).unwrap_err();
+        check_hello(br#"{"event":"hello","version":10,"helper":"0.1.0"}"#).unwrap();
+        let newer = check_hello(br#"{"event":"hello","version":11}"#).unwrap_err();
         assert!(newer.to_string().contains("same release"), "{newer}");
         // Version 3 read `send_files` by path alone, so a file swapped after
         // the composer checked it would go out; version 4 has no feed,
         // version 5 no Threads, version 6 doesn't open posts by their links,
-        // version 7 can't call off a load nobody waits for, and version 8
-        // never tells Threads what was in view, so its pages thin out.
-        for older in [3, 4, 5, 6, 7, 8] {
+        // version 7 can't call off a load nobody waits for, version 8
+        // never tells Threads what was in view, so its pages thin out, and
+        // version 9 only names a Threads reply's photos and videos.
+        for older in [3, 4, 5, 6, 7, 8, 9] {
             let line = format!(r#"{{"event":"hello","version":{older}}}"#);
             let older = check_hello(line.as_bytes()).unwrap_err();
             assert!(older.to_string().contains("same release"), "{older}");

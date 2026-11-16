@@ -52,7 +52,7 @@ const MAX_CAPTION: usize = 2200;
 /// The longest username Instagram allows.
 const MAX_USERNAME: usize = 30;
 /// The posts of a carousel taken, as many as Instagram allows.
-const MAX_ITEMS: usize = 20;
+pub(crate) const MAX_ITEMS: usize = 20;
 /// The line over a Threads post is cut after this many characters.
 const MAX_CONTEXT: usize = 120;
 /// And a link card's title.
@@ -316,7 +316,7 @@ fn link_card(preview: &meta::LinkPreview) -> Option<LinkCard> {
 }
 
 /// A photo or video of a post, as drawn; anything else is left out.
-fn item(media: &meta::Media) -> Option<Item> {
+pub(crate) fn item(media: &meta::Media) -> Option<Item> {
     let video = match media.kind {
         MediaKind::Photo => false,
         MediaKind::Video | MediaKind::Gif => true,
@@ -407,6 +407,9 @@ pub struct Feed {
     /// The one post a link names, instead of the feed: Esc goes on to the
     /// feed.
     pub linked: Option<PostLink>,
+    /// The feed a linked post was opened from (its quote or link card), for
+    /// Esc to go back to rather than the linked post's network's.
+    pub came_from: Option<Network>,
     /// The posts the last frame showed enough of to count as in view
     /// (`ui::threads::draw`), until [`Feed::note_views`] takes them.
     pub drawn: Vec<i64>,
@@ -440,6 +443,7 @@ impl Feed {
             following: false,
             error: None,
             linked: None,
+            came_from: None,
             drawn: Vec::new(),
             in_view: Vec::new(),
             views: Vec::new(),

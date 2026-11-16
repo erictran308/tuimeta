@@ -1,20 +1,27 @@
 //! The comments pane, beside the post they're on: each comment's author and
-//! when, what they wrote, then its likes and replies; replies indented
-//! under their comment. The selected comment has a bar down its left and
-//! all of its text. The post stays in view on the pane's left, its video
-//! playing.
+//! when, what they wrote, its photos and videos (a Threads reply's), then
+//! its likes and replies; replies indented under their comment. The
+//! selected comment has a bar down its left and all of its text. The post
+//! stays in view on the pane's left, its video playing; a comment's video
+//! plays over its picture, in the box [`draw`] returns.
+
+use std::collections::VecDeque;
 
 use chrono::Local;
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use ratatui_image::FontSize;
 use unicode_width::UnicodeWidthStr;
 
-use super::feed::{HEART, VERIFIED, ago, count};
+use super::feed::{HEART, PLAY, VERIFIED, ago, count, draw_still, seek_bar};
+use super::threads::{row_lines, row_of};
 use super::{border, bordered, truncate};
 use crate::comments::{Comment, Comments};
+use crate::images::Images;
+use crate::messages::{Preview, duration};
 use crate::theme::Colors;
 
 /// The widest the pane is: comments read better in a narrow column, and
@@ -28,6 +35,11 @@ const TEXT_LINES: usize = 4;
 const SELECTED_TEXT_LINES: usize = 40;
 /// How far in replies are.
 const REPLY_INDENT: usize = 4;
+/// The selection bar and its space, on every comment's left.
+const BAR: u16 = 2;
+/// The most rows a comment's photos and videos take: about what
+/// threads.com gives a reply's.
+const MEDIA_ROWS: u16 = 8;
 
 /// The feed's pane split for comments: the post on the left, the comments
 /// pane on the right, about two fifths of the width.
@@ -47,15 +59,54 @@ pub fn split(area: Rect) -> [Rect; 2] {
     [post, comments]
 }
 
-/// Draws the comments pane in `area`; `focused` when the keys go to it.
+/// The largest box, in pixels, a comment's picture is drawn in when the
+/// pane takes `area` (its border included), so `load_comments` sends no
+/// bigger one than that needs. `None` before anything was drawn there.
+pub fn picture_box(area: Rect, font: FontSize) -> Option<(u32, u32)> {
+    if area.width < 3 || area.height < 3 {
+        return None;
+    }
+    let inner = area.inner(Margin::new(1, 1));
+    // The bar on the left and a space on the right.
+    let cols = inner.width.saturating_sub(BAR + 1);
+    let size = (
+        u32::from(cols) * u32::from(font.width),
+        u32::from(MEDIA_ROWS) * u32::from(font.height),
+    );
+    (size.0 > 0 && size.1 > 0).then_some(size)
+}
+
+/// What the pane draws.
+pub struct View<'a> {
+    pub comments: &'a mut Comments,
+    /// The keys are in it.
+    pub focused: bool,
+    /// A popup, or a video filling the window, is over it.
+    pub covered: bool,
+    /// The video playing, when it's a comment's: that comment's id, its
+    /// file, and what it's doing ("playing", "paused"…).
+    pub playing: Option<(i64, i32, &'static str)>,
+    /// Where it is and how long it is, in seconds, once its player says.
+    pub progress: Option<(f64, f64)>,
+}
+
+/// Draws the comments pane in `area`. Returns where the comment's video
+/// playing is to show, when all of its picture is in view.
 pub fn draw(
     frame: &mut Frame,
     area: Rect,
-    comments: &mut Comments,
-    focused: bool,
+    view: View,
+    images: &mut Images,
     colors: &Colors,
-) {
-    let title = format!(" {} · {} ", comments.what, truncate(&comments.author, 40));
+) -> Option<Rect> {
+    let View {
+        comments,
+        focused,
+        covered,
+        playing,
+        progress,
+    } = view;
+    let title = format!(" {} · {} ", comments.what(), truncate(&comments.author, 40));
     let block = bordered(colors)
         .title(title)
         .border_style(border(focused, colors));
@@ -78,31 +129,63 @@ pub fn draw(
                 .centered(),
             middle,
         );
-        return;
+        return None;
     }
     // A bar and a space on the left, a space on the right.
-    let text_width = usize::from(inner.width.saturating_sub(3));
-    let lines_of = |comments: &Comments, i: usize| {
-        comment_lines(comments, i, text_width, Local::now().timestamp(), colors)
+    let shape = Shape {
+        width: usize::from(inner.width.saturating_sub(BAR + 1)),
+        font: images.font_size(),
+        now: Local::now().timestamp(),
+        playing,
     };
+    let lay = |comments: &Comments, i: usize| layout(comments, i, &shape, colors);
+    let height = usize::from(inner.height);
     comments.selected = comments.selected.min(comments.rows.len() - 1);
     comments.top = comments.top.min(comments.selected);
-    while comments.top < comments.selected
-        && (comments.top..=comments.selected)
-            .map(|i| lines_of(comments, i).len())
-            .sum::<usize>()
-            > usize::from(inner.height)
-    {
-        comments.top += 1;
-    }
-    let mut lines = Vec::new();
-    for i in comments.top..comments.rows.len() {
-        if lines.len() >= usize::from(inner.height) {
+    // The selected comment in view, all of it if it fits: `top` goes down
+    // until the comments from it to the selected one fit. Each is laid out
+    // once, from the selected one up, only as far as fits.
+    let mut laid: VecDeque<Drawn> = VecDeque::new();
+    let mut used = 0;
+    let mut first = comments.selected;
+    loop {
+        let drawn = lay(comments, first);
+        used += drawn.lines.len();
+        if used > height && first < comments.selected {
+            first += 1;
             break;
         }
-        lines.extend(lines_of(comments, i));
+        laid.push_front(drawn);
+        if first == comments.top || used >= height {
+            break;
+        }
+        first -= 1;
     }
-    if lines.len() < usize::from(inner.height) {
+    comments.top = first;
+    let mut lines = Vec::new();
+    let mut pictures = Vec::new();
+    let mut video_box = None;
+    for i in comments.top..comments.rows.len() {
+        if lines.len() >= height {
+            break;
+        }
+        let drawn = laid.pop_front().unwrap_or_else(|| lay(comments, i));
+        let y = lines.len() as u16;
+        // Pepper's box can't be cut by the pane's edge: all of it, or none.
+        if let Some(spot) = drawn.playing
+            && usize::from(y) + usize::from(spot.y + spot.height) <= height
+        {
+            video_box = Some(Rect::new(
+                inner.x + spot.x,
+                inner.y + y + spot.y,
+                spot.width,
+                spot.height,
+            ));
+        }
+        pictures.extend(drawn.pictures.into_iter().map(|p| (y, p)));
+        lines.extend(drawn.lines);
+    }
+    if lines.len() < height {
         let end = match (&comments.error, &comments.loading, comments.has_more) {
             (_, Some((_, None)), _) => Some("Loading more…".to_string()),
             (Some(why), ..) => Some(format!("Couldn't load more: {why}")),
@@ -116,19 +199,64 @@ pub fn draw(
             );
         }
     }
-    lines.truncate(usize::from(inner.height));
+    lines.truncate(height);
     frame.render_widget(Paragraph::new(lines), inner);
+    // Over their blank rows; one cut by the pane's bottom shows its top.
+    for (y, picture) in pictures {
+        let top = y + picture.y;
+        if usize::from(top) >= height {
+            continue;
+        }
+        draw_still(
+            frame,
+            inner,
+            &picture.still,
+            (picture.x, top as i16),
+            (picture.cols, picture.rows),
+            images,
+            covered,
+            colors,
+        );
+    }
+    // The seek bar, in the blank row right under the video.
+    if let (Some(spot), Some((position, length))) = (video_box, progress)
+        && spot.bottom() < inner.bottom()
+    {
+        let row = Rect::new(spot.x, spot.bottom(), spot.width, 1);
+        frame.render_widget(seek_bar(position, length, spot.width.into(), colors), row);
+    }
+    video_box
 }
 
-/// Row `i`'s lines: its header, its text, its likes and replies, and a
-/// blank line.
-fn comment_lines(
-    comments: &Comments,
-    i: usize,
+/// What every comment of a frame is drawn in.
+struct Shape {
+    /// Columns right of the bar.
     width: usize,
+    font: FontSize,
     now: i64,
-    colors: &Colors,
-) -> Vec<Line<'static>> {
+    playing: Option<(i64, i32, &'static str)>,
+}
+
+/// A comment as drawn: its lines, and the pictures over them.
+struct Drawn {
+    lines: Vec<Line<'static>>,
+    pictures: Vec<Picture>,
+    /// Where the video playing is, from the comment's top left.
+    playing: Option<Rect>,
+}
+
+/// A picture over a comment's blank rows, from its top left.
+struct Picture {
+    still: Preview,
+    x: u16,
+    y: u16,
+    cols: u16,
+    rows: u16,
+}
+
+/// Row `i` as drawn: its header, its text, its photos and videos side by
+/// side, its likes and replies, and a blank line.
+fn layout(comments: &Comments, i: usize, shape: &Shape, colors: &Colors) -> Drawn {
     let comment = &comments.rows[i];
     let selected = i == comments.selected;
     let bar = match selected {
@@ -141,13 +269,13 @@ fn comment_lines(
         0
     };
     let lead = vec![bar, Span::from(" ".repeat(indent))];
-    let width = width.saturating_sub(indent).max(1);
+    let width = shape.width.saturating_sub(indent).max(1);
     let line = |spans: Vec<Span<'static>>| {
         let mut all = lead.clone();
         all.extend(spans);
         Line::from(all)
     };
-    let mut lines = vec![line(header(comment, width, now, colors))];
+    let mut lines = vec![line(header(comment, width, shape.now, colors))];
     let max = if selected {
         SELECTED_TEXT_LINES
     } else {
@@ -158,10 +286,54 @@ fn comment_lines(
             .into_iter()
             .map(|text| line(vec![Span::from(text).fg(colors.fg)])),
     );
-    let meta = meta(comments, i, colors.pills);
+    let shown = comments.shown_index(comment);
+    let playing = shape
+        .playing
+        .filter(|&(id, ..)| id == comment.id)
+        .filter(|&(_, file, _)| {
+            let item = comment.media.get(shown);
+            item.and_then(|it| it.file.as_ref())
+                .is_some_and(|f| f.id == file)
+        });
+    let mut pictures = Vec::new();
+    let mut playing_at = None;
+    let row = row_of(
+        &comment.media,
+        shown,
+        width.min(usize::from(u16::MAX)) as u16,
+        MEDIA_ROWS,
+        shape.font,
+    );
+    if !row.items.is_empty() {
+        let top = lines.len() as u16;
+        let left = BAR + indent as u16;
+        let (placed, rows) = row_lines(&comment.media, &row, width, colors);
+        for (index, x, cols) in placed {
+            if let Some(still) = &comment.media[index].still {
+                pictures.push(Picture {
+                    still: still.clone(),
+                    x: left + x,
+                    y: top,
+                    cols,
+                    rows: row.rows,
+                });
+            }
+            if index == shown && playing.is_some() {
+                playing_at = Some(Rect::new(left + x, top, cols, row.rows));
+            }
+        }
+        lines.extend(rows.into_iter().map(line));
+        // The seek bar's row, under a video, and space before the counts.
+        lines.push(Line::default());
+    }
+    let meta = meta(comments, i, playing.map(|(.., label)| label), colors.pills);
     lines.push(line(vec![Span::from(meta).fg(colors.subtle)]));
     lines.push(Line::default());
-    lines
+    Drawn {
+        lines,
+        pictures,
+        playing: playing_at,
+    }
 }
 
 /// `sam.climbs ✓ · 3h`
@@ -189,14 +361,32 @@ fn header(comment: &Comment, width: usize, now: i64, colors: &Colors) -> Vec<Spa
     spans
 }
 
-/// ` 4 · View 3 replies`, in words without a Nerd Font, as the feed's
-/// counts are.
-fn meta(comments: &Comments, i: usize, icons: bool) -> String {
+/// ` 4 · View 3 replies`, in words without a Nerd Font, as the feed's
+/// counts are; before them, the video shown (`▶ 0:15`, or what it's doing
+/// while it plays) and where the photo shown is among several (`2/3`).
+fn meta(comments: &Comments, i: usize, playing: Option<&str>, icons: bool) -> String {
     let comment = &comments.rows[i];
     let mut parts = Vec::new();
-    // A Threads reply's photo or video isn't shown here, only named.
-    if let Some(what) = comment.attachment {
-        parts.push(format!("[{what}]"));
+    let shown = comments.shown_index(comment);
+    match comment.media.get(shown) {
+        Some(item) => {
+            if item.video {
+                let what = playing.map_or_else(|| duration(item.duration), str::to_string);
+                parts.push(match icons {
+                    true => format!("{PLAY} {what}"),
+                    false => format!("video {what}"),
+                });
+            }
+            if comment.media.len() > 1 {
+                parts.push(format!("{}/{}", shown + 1, comment.media.len()));
+            }
+        }
+        // Named only, when the helper didn't send them.
+        None => {
+            if let Some(what) = comment.attachment {
+                parts.push(format!("[{what}]"));
+            }
+        }
     }
     if let Some(likes) = comment.likes.filter(|&n| n > 0) {
         parts.push(match icons {
@@ -275,14 +465,130 @@ mod tests {
     }
 
     fn rows(comments: &mut Comments) -> Vec<String> {
+        drawn(comments, None, None).0
+    }
+
+    /// Draws the pane in 80 × 30: what's on its rows, and where the video
+    /// playing went.
+    fn drawn(
+        comments: &mut Comments,
+        playing: Option<(i64, i32, &'static str)>,
+        progress: Option<(f64, f64)>,
+    ) -> (Vec<String>, Option<Rect>) {
+        use ratatui_image::picker::Picker;
+        let mut images = Images::new(
+            Picker::halfblocks(),
+            tokio::sync::mpsc::unbounded_channel().0,
+        );
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let mut video = None;
         terminal
-            .draw(|f| draw(f, f.area(), comments, true, &Colors::default()))
+            .draw(|f| {
+                let view = View {
+                    comments,
+                    focused: true,
+                    covered: false,
+                    playing,
+                    progress,
+                };
+                video = draw(f, f.area(), view, &mut images, &Colors::default());
+            })
             .unwrap();
         let buf = terminal.backend().buffer();
-        (0..buf.area.height)
+        let rows = (0..buf.area.height)
             .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
-            .collect()
+            .collect();
+        (rows, video)
+    }
+
+    #[test]
+    fn a_replys_pictures_go_under_its_text_and_its_video_plays_over_its_own() {
+        let mut comments = Comments::new(5, "alice.example");
+        let load = comments.start_load(None, false).unwrap();
+        let video = serde_json::json!({"kind": "video", "file_id": 41, "duration": 15,
+            "width": 720, "height": 1280,
+            "thumbnail": {"file_id": 42, "width": 720, "height": 1280}});
+        let page = vec![
+            comment(
+                1,
+                serde_json::json!({"text": "look", "attachment": "video",
+                "media": [video]}),
+            ),
+            // A video with no cover; then a photo the helper only named.
+            comment(
+                2,
+                serde_json::json!({"media": [{"kind": "video", "file_id": 51,
+                "duration": 3}]}),
+            ),
+            comment(3, serde_json::json!({"attachment": "photo"})),
+        ];
+        comments.on_page(load, Ok((page, false)));
+        let (rows, video_box) = drawn(&mut comments, Some((1, 41, "playing")), None);
+        let at = |text: &str| rows.iter().position(|r| r.contains(text));
+        let text = at("look").unwrap();
+        let counts = at("video playing").expect("what the video does");
+        assert!(counts > text + 1, "rows for its picture: {rows:#?}");
+        let area = video_box.expect("its box, in the pane");
+        assert_eq!(usize::from(area.y), text + 1);
+        // Then a row for its seek bar, before the counts.
+        assert_eq!(usize::from(area.height), counts - text - 2);
+        // Not its: no box. A video without a cover says so where it goes.
+        assert!(
+            drawn(&mut comments, Some((1, 99, "playing")), None)
+                .1
+                .is_none()
+        );
+        comments.move_cursor(2);
+        let (rows, _) = drawn(&mut comments, None, None);
+        assert!(rows.iter().any(|r| r.contains("▶ Video")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("video 0:03")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("[Photo]")), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_replys_video_has_its_seek_bar_under_it_once_its_player_says_where_it_is() {
+        let mut comments = Comments::new(5, "alice.example");
+        let load = comments.start_load(None, false).unwrap();
+        let video = serde_json::json!({"kind": "video", "file_id": 41, "duration": 15,
+            "width": 720, "height": 1280,
+            "thumbnail": {"file_id": 42, "width": 720, "height": 1280}});
+        comments.on_page(
+            load,
+            Ok((
+                vec![comment(1, serde_json::json!({"media": [video]}))],
+                false,
+            )),
+        );
+        let (rows, video_box) = drawn(&mut comments, Some((1, 41, "playing")), Some((5.0, 15.0)));
+        let area = video_box.expect("its box");
+        let under = &rows[usize::from(area.bottom())];
+        assert!(under.contains("0:05"), "{under:?}");
+    }
+
+    #[test]
+    fn the_selected_comment_shows_however_far_down_it_is() {
+        let mut comments = Comments::new(5, "alice.example");
+        let load = comments.start_load(None, false).unwrap();
+        let page = (1..=60)
+            .map(|id| comment(id, serde_json::json!({"text": format!("words of {id}")})))
+            .collect();
+        comments.on_page(load, Ok((page, false)));
+        comments.move_cursor(isize::MAX);
+        let shown = rows(&mut comments);
+        assert!(
+            shown.iter().any(|r| r.contains("words of 60")),
+            "{shown:#?}"
+        );
+        assert!(!shown.iter().any(|r| r.contains("words of 1 ")));
+        assert!(comments.top > 50);
+        // Back up: the view follows, from where it was.
+        comments.move_cursor(-30);
+        let shown = rows(&mut comments);
+        assert!(
+            shown.iter().any(|r| r.contains("words of 30")),
+            "{shown:#?}"
+        );
+        assert_eq!(comments.top, 29);
     }
 
     #[test]
