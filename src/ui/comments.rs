@@ -453,6 +453,40 @@ mod tests {
     use super::*;
     use crate::meta::CommentInfo;
 
+    /// The test wrapping Thai text in a process of its own, so what it writes
+    /// to stderr can be read.
+    const THAI_CHILD: &str = "TUIMETA_TEST_WRAP_THAI";
+
+    #[test]
+    fn wrapping_thai_text_writes_nothing_over_the_screen() {
+        // Thai has no spaces between words, and ICU4X, which textwrap breaks
+        // lines with, has no model for it here: in a debug build it said so
+        // on stderr for every line, over the drawn screen. A release build
+        // prints nothing either way, so there's nothing to check.
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        if std::env::var_os(THAI_CHILD).is_some() {
+            text_lines("มือยาว เป็นแม่นาค เลย 😂😂 ที่นี่ไม่มีช่องว่างระหว่างคำ", 8, 20);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ui::comments::tests::wrapping_thai_text_writes_nothing_over_the_screen",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(THAI_CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        // The child ran this test, not none (renamed or moved, it would).
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        assert!(!stderr.contains("ICU4X"), "{stderr}");
+    }
+
     fn comment(id: i64, fields: serde_json::Value) -> CommentInfo {
         let mut c = serde_json::json!({"id": id, "author": {"name": "Sam Rivera",
             "username": "sam.climbs"}, "date": 0, "text": "so good", "likes": 4});

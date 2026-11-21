@@ -37,6 +37,11 @@ ratatui-textarea = "0.9.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 textwrap = "0.16.4"
+# Only for a feature: textwrap breaks lines with ICU4X, whose debug builds
+# print every warning to stderr, over the screen ("No segmentation model for
+# complex script: Thai" for each Thai line). With `logging` they go to the
+# `log` crate instead, which tuimeta gives no logger.
+icu_provider = { version = "2.3.1", default-features = false, features = ["logging"] }
 tokio = { version = "1.53.1", features = ["full"] }
 toml = "1.1.6"
 unicode-width = "0.2.2"
