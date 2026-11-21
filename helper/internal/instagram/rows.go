@@ -2,8 +2,8 @@
 
 package instagram
 
-// Rows of the timeline that aren't media_or_ad can still hold posts:
-// Instagram's "Suggested for you" (explore_story) rows, and units of
+// Rows of the timeline without a post of their own (media) can still hold
+// posts: Instagram's "Suggested for you" (explore_story) rows, and units of
 // several suggested reels. Their shape isn't known for sure, so a row is
 // searched for media dicts a few levels down, rather than read as one
 // shape that would drop them all the day it changes.
@@ -30,6 +30,72 @@ var preferred = []string{"media_or_ad", "media", "clips_item", "clip", "item"}
 // postless are rows known to hold no post (people to follow, a tray of
 // stories, tags, the "you're all caught up" mark): not searched.
 var postless = []string{"end_of_feed_demarcator", "stories_netego", "suggested_hashtags", "suggested_users"}
+
+// adRows are the fields that make a row an ad, whatever else it holds:
+// counted as ads and never searched, since an ad's items after the first
+// carry no mark of an ad of their own and would pass for suggested posts.
+var adRows = []string{"ad", "ad4ad_in_webfeed"}
+
+// suggestionRows are the fields that make a row with a post of its own one
+// Instagram picked: the post is marked suggested.
+var suggestionRows = []string{"explore_story"}
+
+// suggestionRow reports whether a row has a field that makes its posts
+// suggested ones (suggestionRows).
+func suggestionRow(item map[string]json.RawMessage) bool {
+	return slices.ContainsFunc(suggestionRows, func(k string) bool {
+		_, ok := item[k]
+		return ok
+	})
+}
+
+// adKey is the first of an item's fields (feedRow's, which leaves out
+// stubs) that make it an ad, or "": a list of them, or an ad as Instagram
+// sends one, with its ad_id or its items (a row's other information about
+// ads, a tracking token say, isn't one).
+func adKey(item map[string]json.RawMessage) string {
+	for _, k := range adRows {
+		v, ok := item[k]
+		if !ok {
+			continue
+		}
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(v, &obj) != nil || present(obj["ad_id"]) || present(obj["items"]) {
+			return k
+		}
+	}
+	return ""
+}
+
+// holds reports whether a row's field holds something: a list with
+// anything in it, or an object with a field besides its type's name that
+// isn't empty. A stub such as {"__typename":"XDTAd"} on a row of another
+// kind is no row, neither an ad nor a suggestion.
+func holds(v json.RawMessage) bool {
+	v = bytes.TrimSpace(v)
+	if !present(v) {
+		return false
+	}
+	switch v[0] {
+	case '[':
+		var list []json.RawMessage
+		if json.Unmarshal(v, &list) != nil {
+			return false
+		}
+		return slices.ContainsFunc(list, func(x json.RawMessage) bool { return present(x) })
+	case '{':
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(v, &obj) != nil {
+			return false
+		}
+		for k, x := range obj {
+			if k != "__typename" && present(x) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // rowMedia is the media dicts in a row's value, in order, at most
 // rowPosts.

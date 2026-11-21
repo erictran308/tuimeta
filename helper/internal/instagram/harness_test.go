@@ -165,9 +165,13 @@ type fakeAPI struct {
 	nextUpload   int64
 	reactionResp *slidetypes.SendReactionResponse
 	search       *slidetypes.SearchResponse
-	// feed answers FeedTimeline: the body for the form's max_id ("" for
-	// the first page), with its error.
-	feed func(maxID string) ([]byte, error)
+	// feed answers FeedTimeline: the body for the variables' after cursor
+	// ("" for the first page), with its error, and feedInfo what came
+	// with it.
+	feed     func(after string) ([]byte, error)
+	feedInfo answerInfo
+	// reload answers ReloadIndex (nil: it didn't reload).
+	reload func(ctx context.Context) (bool, error)
 	// comments answers Comments: the body for the path and query.
 	comments func(path string, query url.Values) ([]byte, error)
 	// mediaInfo answers MediaInfo: the body for the pk.
@@ -360,12 +364,29 @@ func (f *fakeAPI) Upload(ctx context.Context, threadKey int64, name, mime string
 	return f.nextUpload, nil
 }
 
-func (f *fakeAPI) FeedTimeline(ctx context.Context, form url.Values) ([]byte, error) {
-	f.record("FeedTimeline", form)
-	if f.feed == nil {
-		return []byte(`{"feed_items":[],"more_available":false,"status":"ok"}`), nil
+func (f *fakeAPI) ReloadIndex(ctx context.Context) (bool, error) {
+	f.record("ReloadIndex", nil)
+	if f.reload == nil {
+		return false, nil
 	}
-	return f.feed(form.Get("max_id"))
+	return f.reload(ctx)
+}
+
+// feedCall is a FeedTimeline request's variables, read back.
+type feedCall map[string]any
+
+func (f *fakeAPI) FeedTimeline(ctx context.Context, variables []byte) ([]byte, answerInfo, error) {
+	var v feedCall
+	if err := json.Unmarshal(variables, &v); err != nil {
+		f.t.Errorf("feed variables %s: %v", variables, err)
+	}
+	f.record("FeedTimeline", v)
+	if f.feed == nil {
+		return feedPageJSON(false, ""), f.feedInfo, nil
+	}
+	after, _ := v["after"].(string)
+	body, err := f.feed(after)
+	return body, f.feedInfo, err
 }
 
 // commentCall is a Comments request as it was asked.

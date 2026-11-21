@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 
+	qs "github.com/google/go-querystring/query"
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-meta/pkg/instameow"
 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
@@ -54,10 +55,13 @@ type api interface {
 	// attachment id a media message then names.
 	Upload(ctx context.Context, threadKey int64, name, mime string, data []byte, voice bool) (int64, error)
 
-	// FeedTimeline asks for a page of the home feed with form (feedForm)
-	// and returns the answer's body, also with an error, when Instagram
-	// said why.
-	FeedTimeline(ctx context.Context, form url.Values) ([]byte, error)
+	// FeedTimeline sends the website's feed query with variables
+	// (feedVariables) and returns the answer's body, also with an error,
+	// when Instagram said why, and what came with it, for the log.
+	FeedTimeline(ctx context.Context, variables []byte) ([]byte, answerInfo, error)
+	// ReloadIndex loads instagram.com's page again for fresh tokens, unless
+	// it did within 15 minutes; true when it did.
+	ReloadIndex(ctx context.Context) (bool, error)
 
 	// Comments GETs path (a post's comments, or a comment's replies) on
 	// www.instagram.com with query, as from the post's page (referer), and
@@ -117,22 +121,45 @@ func (r realAPI) Upload(ctx context.Context, threadKey int64, name, mime string,
 	return resp.Payload.RealMetadata.GetFbId(), nil
 }
 
-// FeedTimeline is the web client's own request for the home feed, through
-// the session's client, so it carries the session's cookies and the
-// browser it says it is (browser.Identity.Use wraps the client's
-// transport), with the headers instameow's own web API requests have.
-func (r realAPI) FeedTimeline(ctx context.Context, form url.Values) ([]byte, error) {
+// FeedTimeline is the website's feed query, through the session's client,
+// so it carries the session's cookies and the browser it says it is
+// (browser.Identity.Use wraps the client's transport), with the page's
+// tokens (fb_dtsg, lsd and the rest) as instameow's own GraphQL requests
+// have them, from the page it loaded last. NewHTTPQuery reads those and
+// counts the request (__req) without the library's lock, as instameow's
+// own requests on other goroutines do: a query made while instameow is
+// loading its page again (after an error of its own) can go out with half
+// of the new page's tokens and be refused, and two requests can share a
+// number. That's a data race the library has for its own requests too;
+// its lock isn't reachable from here.
+func (r realAPI) FeedTimeline(ctx context.Context, variables []byte) ([]byte, answerInfo, error) {
 	cli := r.GetHTTP()
 	base := r.GetEndpoint("base_url")
+	q := cli.NewHTTPQuery()
+	q.FbAPICallerClass = "RelayModern"
+	q.FbAPIReqFriendlyName = feedQuery
+	q.Variables = string(variables)
+	q.ServerTimestamps = "true"
+	q.DocID = feedDocID
+	q.Crn = "comet.igweb.PolarisFeedRoute"
+	form, err := qs.Values(q)
+	if err != nil {
+		return nil, answerInfo{}, err
+	}
 	h := cli.BuildHeaders(true, false)
-	feedHeaders(h, base)
-	_, body, err := cli.MakeRequest(ctx, base+feedPath, http.MethodPost, h, []byte(form.Encode()), types.FORM)
-	return body, err
+	feedQueryHeaders(h, base)
+	resp, body, err := cli.MakeRequest(ctx, base+feedPath, http.MethodPost, h, []byte(form.Encode()), types.FORM)
+	if a := infoOf(resp); a.host == "www.instagram.com" || a.host == "instagram.com" {
+		// Keep what cookies instagram.com's answer sets, as instameow's page
+		// loads do, an answer that says no too; never another host's.
+		r.GetCookies().UpdateFromResponse(resp)
+	}
+	return body, infoOf(resp), err
 }
 
 // Comments is the web client's request for a post's comments, or a
-// comment's replies, made as FeedTimeline is, from the post's page: a GET,
-// which a page's fetch sends without an Origin.
+// comment's replies: a GET from the post's page (commentHeaders), which a
+// page's fetch sends without an Origin.
 func (r realAPI) Comments(ctx context.Context, path string, query url.Values, referer string) ([]byte, error) {
 	cli := r.GetHTTP()
 	base := r.GetEndpoint("base_url")
@@ -170,11 +197,11 @@ func commentsURL(base, path string, query url.Values) string {
 	return base + path + "?" + query.Encode()
 }
 
-// feedHeaders are what the web client's feed request adds to the headers
-// every web request has: the ones instameow's FetchMedia sets, as a fetch
-// from the instagram.com page. (FetchMedia also sends X-Web-Session-ID,
-// which instameow keeps to itself: the only way to it, NewHTTPQuery, also
-// counts a GraphQL request, unguarded, while others may be counting.)
+// feedHeaders are what the web client's GETs (a post's comments, its
+// media info) add to the headers every web request has: the ones
+// instameow's FetchMedia sets, as a fetch from the instagram.com page.
+// (FetchMedia also sends X-Web-Session-ID, which instameow keeps to
+// itself.)
 func feedHeaders(h http.Header, base string) {
 	h.Set("x-requested-with", "XMLHttpRequest")
 	h.Set("origin", base)
@@ -182,6 +209,18 @@ func feedHeaders(h http.Header, base string) {
 	h.Set("sec-fetch-dest", "empty")
 	h.Set("sec-fetch-mode", "cors")
 	h.Set("sec-fetch-site", "same-origin")
+}
+
+// feedQueryHeaders are what the website's feed query adds to the headers
+// every web request has: a fetch from the home page that names its query.
+func feedQueryHeaders(h http.Header, base string) {
+	h.Set("origin", base)
+	h.Set("referer", base+"/")
+	h.Set("sec-fetch-dest", "empty")
+	h.Set("sec-fetch-mode", "cors")
+	h.Set("sec-fetch-site", "same-origin")
+	h.Set("x-fb-friendly-name", feedQuery)
+	h.Set("x-root-field-name", feedRoot)
 }
 
 // quietLogger is the only logger instameow gets. At debug and trace levels

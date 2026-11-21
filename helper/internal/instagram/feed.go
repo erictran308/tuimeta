@@ -3,17 +3,20 @@
 package instagram
 
 // The home feed (load_feed): photos and videos from the people and pages
-// the account follows, read with the request instagram.com's home page
-// makes for it, through the logged-in web session. Only pages are asked
-// for: nothing says which posts were seen, watched or for how long (the
-// web client's seen_posts and feed_view_info are never sent), and nothing
-// is liked or followed. Files download only on download, like any other.
+// the account follows, read with the query instagram.com's home page sends
+// for it (since November 2026; the /api/v1/feed/timeline/ request before it
+// now sends the home page instead), through the logged-in web session.
+// Only pages are asked for: nothing says which posts were seen, watched or
+// for how long (the web client's seen_posts and feed_view_info are never
+// sent), and nothing is liked or followed. Files download only on
+// download, like any other.
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/url"
 	"slices"
@@ -24,6 +27,8 @@ import (
 	"unicode/utf8"
 
 	mcookies "go.mau.fi/mautrix-meta/pkg/messagix/cookies"
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
+	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 
 	"github.com/erictran308/tuimeta/helper/internal/backend"
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
@@ -32,8 +37,16 @@ import (
 )
 
 const (
-	// feedPath is the web client's feed request, on www.instagram.com.
-	feedPath = "/api/v1/feed/timeline/"
+	// feedPath is where the web client sends its feed query, on
+	// www.instagram.com, and feedQuery, feedDocID and feedRoot are the
+	// query's name, its persisted document and the field it answers in,
+	// as the website's own request of 2026-11-21 has them.
+	feedPath  = "/graphql/query"
+	feedQuery = "PolarisFeedRootPaginationCachedQuery_subscribe"
+	feedDocID = "29614052288226084"
+	feedRoot  = "xdt_api__v1__feed__timeline__connection"
+	// feedFirst is how many rows the website asks for a page.
+	feedFirst = 12
 	// feedGap is the least time between two feed requests. A key held down
 	// in tuimeta asks for page after page, and a client paging faster than
 	// anyone scrolls is what Instagram's checks look for.
@@ -42,6 +55,12 @@ const (
 	// the ones before was left out (only ads, say), so a load doesn't come
 	// back empty while there's more.
 	feedTries = 3
+	// reloadEvery is how long after the page was asked to load again for
+	// fresh tokens it isn't asked again: instameow's own wait after a reload.
+	reloadEvery = 15 * time.Minute
+	// reloadTimeout is how long loading the page again may take: comments
+	// and a linked post wait for it.
+	reloadTimeout = 30 * time.Second
 	// maxCarousel is the most media of one post kept: Instagram allows 20.
 	maxCarousel = 20
 	// maxCaption is Instagram's own limit on a caption, in characters.
@@ -59,6 +78,8 @@ var (
 	errFeed       = "Couldn't load the feed from Instagram; try again."
 	errFeedAnswer = proto.Err(proto.NetworkError,
 		"Instagram's answer about the feed couldn't be read; try again later.")
+	errFeedStale = proto.Err(proto.NetworkError,
+		"Instagram wants this session's page loaded again; try again in a few minutes.")
 )
 
 // feedState is where the feed got to. It has its own lock, held for a
@@ -68,11 +89,14 @@ type feedState struct {
 	mu sync.Mutex
 	// epoch is the login the cursor belongs to: another login starts over.
 	epoch   int
-	cursor  string // next_max_id of the last page; "" before the first
+	cursor  string // end_cursor of the last page; "" before the first
 	started bool   // a page has come since the login or the last fresh load
 	more    bool
 	last    time.Time // when the last request went out
 	gap     time.Duration
+	// reloadFailed is when loading the page again for fresh tokens last
+	// failed: not tried again within reloadEvery.
+	reloadFailed time.Time
 	// posts are the ids given, by Instagram's media id, so a post seen
 	// again keeps its id; next is the last id given, never reused in the
 	// run, even after another login.
@@ -100,7 +124,7 @@ func (f *feedState) sync(epoch int) {
 	if f.posts != nil && f.epoch == epoch {
 		return
 	}
-	f.epoch, f.cursor, f.started, f.more = epoch, "", false, false
+	f.epoch, f.cursor, f.started, f.more, f.reloadFailed = epoch, "", false, false, time.Time{}
 	f.posts = map[string]int64{}
 	f.media = map[int64]postRef{}
 	f.comments = map[string]int64{}
@@ -138,24 +162,32 @@ func (b *Instagram) LoadFeed(ctx context.Context, _ int, fresh bool, box backend
 		if err := f.wait(ctx); err != nil {
 			return nil, false, err
 		}
-		body, err := conn.cli.FeedTimeline(withQuietLog(ctx), feedForm(conn.cookies.Get(mcookies.IGCookieDeviceID), f.cursor))
-		f.last = time.Now()
+		body, info, err := b.askFeed(ctx, conn, f)
 		if err == nil {
 			err = refused(body, errFeed)
 		}
 		if err != nil {
-			warnFailed(ctx, "instagram: feed failed", err)
+			// An error status with a body: Meta's codes and where it was
+			// sent say more than the status, and the log says what came.
+			if errors.Is(err, httpclient.ErrUnexpectedError) && len(body) > 0 && ctx.Err() == nil {
+				hlog.Warn("instagram: feed refused", unreadableAttrs(body, info, feedPath, err)...)
+				if e := answerError(body, info); e != errFeedAnswer {
+					return nil, false, e
+				}
+			} else {
+				warnFailed(ctx, "instagram: feed failed", err)
+			}
 			return nil, false, feedError(err, body, errFeed)
 		}
 		page, err := parseFeed(body)
 		if err != nil {
-			hlog.Warn("instagram: feed unreadable", hlog.Kind(err))
-			return nil, false, errFeedAnswer
+			hlog.Warn("instagram: feed unreadable", unreadableAttrs(body, info, feedPath, err)...)
+			return nil, false, answerError(body, info)
 		}
 		f.started = true
 		f.cursor = page.next
 		f.more = page.more && page.next != ""
-		st := feedStats{rows: page.rows, ads: page.ads, unreadable: page.unreadable}
+		st := feedStats{rows: page.rows, ads: page.ads, unreadable: page.unreadable, parts: page.parts}
 		for i := range page.media {
 			p, ok := b.feedPost(f, &page.media[i], box, &st)
 			if ok && !given[p.ID] {
@@ -169,6 +201,89 @@ func (b *Instagram) LoadFeed(ctx context.Context, _ int, fresh bool, box backend
 		}
 	}
 	return posts, f.more, nil
+}
+
+// askFeed sends one feed request (feedGap has passed), and once more when
+// Instagram says the page's tokens are out of date and instameow loads its
+// page again, as it does for its own requests: not when it did so lately
+// (it won't within 15 minutes, and the tokens would be the same), nor
+// within reloadEvery of a reload that failed, so one that keeps failing
+// doesn't load a whole page with every feed page. A reload that says the
+// session can't go on says so. The reload isn't called off with the load,
+// as instameow's own isn't; comments and a linked post wait for it, since
+// f.mu is held.
+func (b *Instagram) askFeed(ctx context.Context, conn *connection, f *feedState) ([]byte, answerInfo, error) {
+	send := func() ([]byte, answerInfo, error) {
+		body, info, err := conn.cli.FeedTimeline(withQuietLog(ctx), feedVariables(conn.cookies.Get(mcookies.IGCookieDeviceID), f.cursor))
+		f.last = time.Now()
+		return body, info, err
+	}
+	body, info, err := send()
+	// A page is the usual answer, told by its first bytes, so the rest of
+	// the body isn't read twice for an error.
+	if err == nil && holdsPage(body) {
+		return body, info, nil
+	}
+	// Meta's stale-token answer, with whatever status it came.
+	if code, _ := errorCode(body); code != int64(types.ErrPleaseReloadPage.ErrorCode) {
+		return body, info, err
+	}
+	// Where nothing is tried again, the answer goes on as it came, its
+	// error status with it.
+	if !f.reloadFailed.IsZero() && time.Since(f.reloadFailed) < reloadEvery {
+		return body, info, err
+	}
+	// Not called off with the load, but not waited for past reloadTimeout.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(withQuietLog(ctx)), reloadTimeout)
+	did, rerr := conn.cli.ReloadIndex(rctx)
+	cancel()
+	if rerr != nil {
+		f.reloadFailed = time.Now()
+		hlog.Warn("instagram: feed tokens not reloaded", hlog.Kind(rerr))
+		if a := authError(rerr); a != nil {
+			return nil, answerInfo{}, a
+		}
+		return body, info, err
+	}
+	if !did {
+		return body, info, err
+	}
+	hlog.Info("instagram: feed tokens reloaded")
+	if err := f.wait(ctx); err != nil {
+		return nil, answerInfo{}, err
+	}
+	return send()
+}
+
+// answerError is what an answer that holds no page tells the user, as this
+// load's error only (the account's state is the socket's to say, which
+// learns soon enough when the session has ended): the session's trouble
+// when the answer, or where it was sent, says so (Meta's
+// "please log in", a redirect to the login or challenge pages, which the
+// library catches only on facebook.com), tokens still out of date after
+// askFeed, else errFeedAnswer.
+func answerError(body []byte, a answerInfo) error {
+	code, _ := errorCode(body)
+	switch code {
+	case int64(types.ErrPleaseLogIn.ErrorCode):
+		return errSessionEnded
+	case int64(types.ErrPleaseReloadPage.ErrorCode):
+		return errFeedStale
+	}
+	for _, why := range errorTexts(body) {
+		if e := refusal(feedAnswer{Message: why}); e != nil {
+			return e
+		}
+	}
+	switch placeClass(a.host, a.path, feedPath) {
+	case "login":
+		return errSessionEnded
+	case "challenge", "checkpoint":
+		return errCheckpoint
+	case "suspended":
+		return errSuspended
+	}
+	return errFeedAnswer
 }
 
 // wait holds a request back until feedGap has passed since the last one;
@@ -195,24 +310,49 @@ func (f *feedState) wait(ctx context.Context) error {
 	}
 }
 
-// feedForm is the feed request's body, as the web client sends it, less
-// what reports views: deviceID is the session's ig_did cookie (left out
-// when it has none), cursor the last page's next_max_id (none for the
-// first page).
-func feedForm(deviceID, cursor string) url.Values {
-	form := url.Values{
-		"is_async_ads_double_request":      {"0"},
-		"is_async_ads_in_headload_enabled": {"0"},
-		"is_async_ads_rti":                 {"0"},
-		"rti_delivery_backend":             {"0"},
+// feedVariables are the feed query's variables, as the web client sends
+// them, less what reports views: deviceID is the session's ig_did cookie
+// (left out when it has none), cursor the last page's end_cursor (none,
+// null, for the first page). The relay flags are the website's values;
+// they pick which fields the answer has, not what's reported.
+func feedVariables(deviceID, cursor string) []byte {
+	type data struct {
+		DeviceID         string `json:"device_id,omitempty"`
+		AdsDoubleRequest string `json:"is_async_ads_double_request"`
+		AdsInHeadload    string `json:"is_async_ads_in_headload_enabled"`
+		AdsRTI           string `json:"is_async_ads_rti"`
+		RTIBackend       string `json:"rti_delivery_backend"`
 	}
-	if deviceID != "" {
-		form.Set("device_id", deviceID)
+	v := struct {
+		After          *string `json:"after"`
+		Before         *string `json:"before"`
+		Data           data    `json:"data"`
+		First          int     `json:"first"`
+		Last           *int    `json:"last"`
+		Variant        string  `json:"variant"`
+		ShortDrama     bool    `json:"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider"`
+		ProductTags    bool    `json:"__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider"`
+		MultiCaption   bool    `json:"__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider"`
+		ThreadsStyle   bool    `json:"__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider"`
+		RecoDebug      bool    `json:"__relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider"`
+		AdDebug        bool    `json:"__relay_internal__pv__PolarisAdDebugToolEnabledrelayprovider"`
+		SuggestedCards bool    `json:"__relay_internal__pv__PolarisSuggestedUserFeedUnitCardsEnabledrelayprovider"`
+	}{
+		Data:           data{DeviceID: deviceID, AdsDoubleRequest: "0", AdsInHeadload: "0", AdsRTI: "0", RTIBackend: "0"},
+		First:          feedFirst,
+		Variant:        "home",
+		ShortDrama:     true,
+		MultiCaption:   true,
+		SuggestedCards: true,
 	}
 	if cursor != "" {
-		form.Set("max_id", cursor)
+		v.After = &cursor
 	}
-	return form
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err) // only strings, numbers and booleans
+	}
+	return b
 }
 
 // feedAnswer is how Instagram says no: {"status":"fail","message":…}.
@@ -226,7 +366,7 @@ type feedAnswer struct {
 // the session's trouble, else failed (what wasn't done).
 func refused(body []byte, failed string) error {
 	var a feedAnswer
-	if json.Unmarshal(body, &a) != nil || a.Status != "fail" {
+	if json.Unmarshal(unguarded(body), &a) != nil || a.Status != "fail" {
 		return nil
 	}
 	if e := refusal(a); e != nil {
@@ -277,7 +417,7 @@ func feedError(err error, body []byte, failed string) error {
 		return pe
 	}
 	var a feedAnswer
-	if json.Unmarshal(body, &a) == nil {
+	if json.Unmarshal(unguarded(body), &a) == nil {
 		if e := refusal(a); e != nil {
 			return e
 		}
@@ -432,23 +572,94 @@ type feedPage struct {
 	more            bool
 	next            string
 	ads, unreadable int
-	rows            map[string]*rowCount // items that aren't media_or_ad, by rowKey
+	rows            map[string]*rowCount // rows without a post of their own, by rowKey
+	// parts is how many JSON values the answer held, the page's among them.
+	parts int
 }
 
-// parseFeed reads an answer's media, in order: each media_or_ad item, and
-// the posts other rows hold (rows.go), which are suggested ones. Rows with
-// none (people to follow, stories, "you're all caught up") are passed
-// over, and so are ads and items that don't read.
+// holdsPage reports whether an answer holds a page of the feed, in any of
+// its parts, told by how each begins: the page is the usual answer, and
+// then the rest isn't read again for an error.
+func holdsPage(body []byte) bool {
+	key := []byte(`"` + feedRoot + `":{`)
+	if bytes.Contains(head(unguarded(body), 256), key) {
+		return true
+	}
+	return slices.ContainsFunc(parts(body), func(p json.RawMessage) bool {
+		return bytes.Contains(head(p, 256), key)
+	})
+}
+
+// errNoFeedPage is an answer that reads but holds no page: GraphQL's
+// errors in its place, say, when the query's document is no longer known.
+var errNoFeedPage = feedErr("no_feed_page")
+
+// feedErr is an error the log names by its code.
+type feedErr string
+
+func (e feedErr) Error() string     { return string(e) }
+func (e feedErr) ErrorCode() string { return string(e) }
+
+// parseFeed reads an answer's media, in order: the post of each row that
+// has one (media), and the posts other rows hold (rows.go), which are
+// suggested ones. Ads, rows with no post (people to follow, stories,
+// "you're all caught up") and items that don't read are passed over.
 func parseFeed(body []byte) (feedPage, error) {
-	var r struct {
-		Items []json.RawMessage `json:"feed_items"`
-		More  flexBool          `json:"more_available"`
-		Next  flexString        `json:"next_max_id"`
+	type answer struct {
+		Data *struct {
+			Conn *struct {
+				Edges []struct {
+					Node json.RawMessage `json:"node"`
+				} `json:"edges"`
+				PageInfo struct {
+					More flexBool   `json:"has_next_page"`
+					Next flexString `json:"end_cursor"`
+				} `json:"page_info"`
+			} `json:"xdt_api__v1__feed__timeline__connection"`
+		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &r); err != nil {
-		return feedPage{}, err
+	// A Relay answer can come as several JSON values one after another
+	// (the page, then parts sent later): the page is the first that has it.
+	dec := json.NewDecoder(bytes.NewReader(unguarded(body)))
+	var r answer
+	for n := 0; ; n++ {
+		r = answer{}
+		err := dec.Decode(&r)
+		var te *json.UnmarshalTypeError
+		if err != nil && !errors.As(err, &te) {
+			if n > 0 {
+				return feedPage{}, errNoFeedPage
+			}
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				// Cut short: json.Unmarshal says so and where, which the
+				// log shows.
+				if uerr := json.Unmarshal(unguarded(body), &answer{}); uerr != nil {
+					return feedPage{}, uerr
+				}
+			}
+			return feedPage{}, err
+		}
+		// A field of a type not expected leaves the rest of the value read,
+		// and the values after it.
+		if r.Data != nil && r.Data.Conn != nil {
+			break
+		}
+		if n == maxValues-1 {
+			return feedPage{}, errNoFeedPage
+		}
 	}
-	page := feedPage{more: bool(r.More), next: string(r.Next), rows: map[string]*rowCount{}}
+	// What comes after the page is counted for the log, not read: a part
+	// sent later of a shape not seen yet.
+	parts := 1
+	for range maxValues {
+		var v json.RawMessage
+		if dec.Decode(&v) != nil {
+			break
+		}
+		parts++
+	}
+	conn := r.Data.Conn
+	page := feedPage{more: bool(conn.PageInfo.More), next: string(conn.PageInfo.Next), rows: map[string]*rowCount{}, parts: parts}
 	take := func(raw json.RawMessage, suggested bool) {
 		var m feedMedia
 		switch {
@@ -461,14 +672,29 @@ func parseFeed(body []byte) (feedPage, error) {
 			page.media = append(page.media, m)
 		}
 	}
-	for _, raw := range r.Items {
-		var item map[string]json.RawMessage
-		if json.Unmarshal(raw, &item) != nil {
+	for _, edge := range conn.Edges {
+		item, ok := feedRow(edge.Node)
+		if !ok {
 			page.unreadable++
 			continue
 		}
-		if media, ok := item["media_or_ad"]; ok && present(media) {
-			take(media, false)
+		if key := adKey(item); key != "" {
+			// An ad row is never searched, nor its post taken: only an ad's
+			// first item says it's one. It's counted as an ad, not a row.
+			page.ads++
+			continue
+		}
+		media, ok := item["media"]
+		if !ok {
+			media, ok = item["media_or_ad"] // the field's name before
+		}
+		// A post of its own is one media dict; anything else under the
+		// name (a list of several, say) is searched as other rows are.
+		ok = ok && bytes.HasPrefix(bytes.TrimSpace(media), []byte("{"))
+		if ok {
+			// A row with a suggestion as well as its post is one Instagram
+			// picked, not only a followed account's.
+			take(media, suggestionRow(item))
 			continue
 		}
 		key := rowKey(item)
@@ -485,11 +711,31 @@ func parseFeed(body []byte) (feedPage, error) {
 		if len(found) > 0 {
 			count.withPosts++
 		}
+		// A row's posts are suggested, but for a list of posts of its own
+		// (under media), which are only as the row says.
+		suggested := key != "media" && key != "media_or_ad" || suggestionRow(item)
 		for _, m := range found[:min(len(found), rowPosts)] {
-			take(m, true)
+			take(m, suggested)
 		}
 	}
 	return page, nil
+}
+
+// feedRow is a row's fields that hold something (holds): a node names
+// every kind of row there is, null but for its own, and a field with a
+// string or a number (an id, a token) is no kind of row.
+func feedRow(node json.RawMessage) (map[string]json.RawMessage, bool) {
+	var all map[string]json.RawMessage
+	if json.Unmarshal(node, &all) != nil || all == nil {
+		return nil, false
+	}
+	item := map[string]json.RawMessage{}
+	for k, v := range all {
+		if k != "__typename" && holds(v) {
+			item[k] = v
+		}
+	}
+	return item, true
 }
 
 // feedStats is what one page held, for helper.log: counts only, under
@@ -505,12 +751,17 @@ type feedStats struct {
 	progressive, dash, dashSilent, unplayable int
 	// Posts left out: no media to show, no shortcode to open them at.
 	noMedia, noCode int
+	// parts is how many JSON values the answer held (Instagram's only).
+	parts int
 }
 
 func (st *feedStats) log() {
 	net := "instagram: "
 	if st.threads {
 		net = "threads: "
+	}
+	if st.parts > 1 {
+		hlog.Info(net+"feed page in parts", hlog.Int("parts", int64(st.parts)))
 	}
 	if st.ads+st.unreadable > 0 {
 		hlog.Info(net+"feed items left out", hlog.Int("ads", int64(st.ads)), hlog.Int("unreadable", int64(st.unreadable)))

@@ -6,9 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,11 +21,12 @@ import (
 	"github.com/erictran308/tuimeta/helper/internal/backend"
 	"github.com/erictran308/tuimeta/helper/internal/browser"
 	"github.com/erictran308/tuimeta/helper/internal/cookies"
+	"github.com/erictran308/tuimeta/helper/internal/hlog"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
 )
 
-// The feed answers below are hand-written in the shape the web client's
-// feed request is answered with; nothing here talks to Instagram.
+// The feed answers below are hand-written in the shape the website's feed
+// query is answered with; nothing here talks to Instagram.
 
 func feedUserJSON(igid, username, name string, verified bool) string {
 	return fmt.Sprintf(`{"pk":"%s","pk_id":"%s","username":"%s","full_name":%q,"is_verified":%v,"is_private":false,
@@ -87,22 +89,34 @@ func carouselPost(id, code string) string {
 		id, images(cand(720, 720, "k"+id+"_3")), cand(720, 720, "v"+id+"_3"))
 }
 
-// rawItem before an item puts it in feed_items as it is, not as media.
+// rawItem before a row puts it in the page as it is, not as a post.
 const rawItem = "\x00raw"
 
+// feedPageJSON is a page of the feed query's answer: has_next_page more,
+// end_cursor next (null when ""), and a row for each item, a post's
+// unless it's raw or a kind of row of its own.
 func feedPageJSON(more bool, next string, items ...string) []byte {
+	rows := make([]string, len(items))
 	for i, it := range items {
 		if raw, ok := strings.CutPrefix(it, rawItem); ok {
-			items[i] = raw
-		} else if !strings.HasPrefix(it, `{"suggested_users"`) && !strings.HasPrefix(it, `{"end_of_feed`) && !strings.HasPrefix(it, `{"stories_netego`) {
-			items[i] = `{"media_or_ad":` + it + `}`
+			rows[i] = raw
+		} else if strings.HasPrefix(it, `{"suggested_users"`) || strings.HasPrefix(it, `{"end_of_feed`) || strings.HasPrefix(it, `{"stories_netego`) {
+			rows[i] = it
+		} else {
+			rows[i] = `{"media":` + it + `,"ad":null,"explore_story":null,"__typename":"XDTFeedItem"}`
 		}
+		rows[i] = `{"node":` + rows[i] + `,"cursor":null}`
 	}
-	return fmt.Appendf(nil, `{"num_results":%d,"more_available":%v,"auto_load_more_enabled":true,"next_max_id":%q,
-		"feed_items":[%s],"is_direct_v2_enabled":true,"status":"ok"}`, len(items), more, next, strings.Join(items, ","))
+	cursor := "null"
+	if next != "" {
+		cursor = strconv.Quote(next)
+	}
+	return fmt.Appendf(nil, `{"data":{"xdt_api__v1__feed__timeline__connection":{"pagination_source":null,"edges":[%s],
+		"page_info":{"has_next_page":%v,"end_cursor":%s,"has_previous_page":false,"start_cursor":null}}},
+		"extensions":{"is_final":true},"status":"ok"}`, strings.Join(rows, ","), more, cursor)
 }
 
-// feedHarness is a logged-in harness whose feed answers pages by max_id,
+// feedHarness is a logged-in harness whose feed answers pages by their after cursor,
 // recording when each request came.
 func feedHarness(t *testing.T, pages map[string][]byte) (*harness, *[]time.Time) {
 	t.Helper()
@@ -242,6 +256,291 @@ func TestAdsAndRowsThatArentPostsAreLeftOut(t *testing.T) {
 	}
 }
 
+func TestAnAdRowsItemsNeverShowThoughOnlyTheFirstIsMarked(t *testing.T) {
+	log := &logBuffer{}
+	hlog.SetOutput(log)
+	t.Cleanup(func() { hlog.SetOutput(io.Discard) })
+	// As the website gets them: the ad's first item says it's one, the
+	// rest of its carousel nothing at all.
+	adRow := rawItem + `{"media":null,"ad":{"ad_id":"120200000000","global_position":3,"items":[` +
+		photoPost("3400000000000000097", "AdCarou97", mayaFeed, `null`, `"product_type":"ad"`) + `,` +
+		photoPost("3400000000000000096", "AdCarou96", mayaFeed, `null`, `"product_type":""`) +
+		`]},"explore_story":null,"__typename":"XDTFeedItem"}`
+	suggested := rawItem + `{"media":null,"ad":null,"explore_story":{"media":` +
+		photoPost("3400000000000000095", "DAbcSugg95", samFeed, `null`, `"explore":{"title":"Suggested for you"}`) +
+		`,"ad":null,"id":"x"},"__typename":"XDTFeedItem"}`
+	h, _ := feedHarness(t, map[string][]byte{"": feedPageJSON(false, "",
+		adRow,
+		photoPost("3400000000000000094", "DAbcKept94", mayaFeed, `null`, ""),
+		rawItem+`{"media":null,"ad4ad_in_webfeed":{"id":"y","items":[`+photoPost("3400000000000000093", "AdAd4Ad93", mayaFeed, `null`, "")+`]},"__typename":"XDTFeedItem"}`,
+		suggested)})
+	posts, _ := load(t, h, false)
+	var got []string
+	for _, p := range posts {
+		got = append(got, fmt.Sprintf("%s:%v", p.URL, p.Suggested))
+	}
+	if want := []string{"https://www.instagram.com/p/DAbcKept94/:false", "https://www.instagram.com/p/DAbcSugg95/:true"}; !slices.Equal(got, want) {
+		t.Errorf("got %v", got)
+	}
+	if line := log.String(); !strings.Contains(line, "feed items left out ads=2 unreadable=0") || strings.Contains(line, "ad=") {
+		t.Errorf("log %q", line)
+	}
+}
+
+func TestARowThatIsAnAdIsLeftOutWhateverElseItHolds(t *testing.T) {
+	h, _ := feedHarness(t, map[string][]byte{"": feedPageJSON(false, "",
+		// A post with nothing of an ad about it, in a row that's an ad.
+		rawItem+`{"media":`+photoPost("3400000000000000092", "AdMedia92", mayaFeed, `null`, "")+
+			`,"ad":{"ad_id":"120200000001","items":[]},"__typename":"XDTFeedItem"}`,
+		// A followed account's post under the field's name before.
+		rawItem+`{"media_or_ad":`+photoPost("3400000000000000091", "DAbcOldF91", mayaFeed, `null`, "")+`}`)})
+	posts, _ := load(t, h, false)
+	if len(posts) != 1 || posts[0].URL != "https://www.instagram.com/p/DAbcOldF91/" || posts[0].Suggested {
+		t.Errorf("got %+v", posts)
+	}
+}
+
+func TestStaleTokensLoadThePageAgainAndAskOnceMore(t *testing.T) {
+	stale := []byte(`for (;;);{"__ar":1,"error":1357004,"errorSummary":"Sorry, something went wrong","payload":null}`)
+	good := feedPageJSON(false, "", photoPost("3400000000000000090", "DAbcStal90", mayaFeed, `null`, ""))
+	for _, c := range []struct {
+		name      string
+		reloads   bool
+		want      int // FeedTimeline requests
+		wantPosts int
+	}{
+		{"reloaded", true, 2, 1},
+		{"instameow reloaded lately", false, 1, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.b.feed.gap = time.Millisecond
+			reloaded := false
+			h.api.reload = func(context.Context) (bool, error) {
+				reloaded = c.reloads
+				return c.reloads, nil
+			}
+			h.api.feed = func(string) ([]byte, error) {
+				if reloaded {
+					return good, nil
+				}
+				return stale, nil
+			}
+			h.login(mailbox(t, "", false))
+			posts, _, err := h.b.LoadFeed(context.Background(), 10, false, backend.Box{}, "")
+			if h.api.count("ReloadIndex") != 1 || h.api.count("FeedTimeline") != c.want || len(posts) != c.wantPosts {
+				t.Errorf("%d reloads, %d requests, %d posts, %v", h.api.count("ReloadIndex"), h.api.count("FeedTimeline"), len(posts), err)
+			}
+			if !c.reloads && !errors.Is(err, errFeedStale) {
+				t.Errorf("got %v", err)
+			}
+		})
+	}
+	// A page still stale after the reload isn't asked for a third time.
+	h := newHarness(t)
+	h.b.feed.gap = time.Millisecond
+	h.api.reload = func(context.Context) (bool, error) { return true, nil }
+	h.api.feed = func(string) ([]byte, error) { return stale, nil }
+	h.login(mailbox(t, "", false))
+	if _, _, err := h.b.LoadFeed(context.Background(), 10, false, backend.Box{}, ""); err == nil || h.api.count("FeedTimeline") != 2 || h.api.count("ReloadIndex") != 1 {
+		t.Errorf("%v after %d requests", err, h.api.count("FeedTimeline"))
+	}
+}
+
+func TestARowsPostIsSuggestedWhenTheRowIsMoreAndAnAdStubIsNoAd(t *testing.T) {
+	h, _ := feedHarness(t, map[string][]byte{"": feedPageJSON(false, "",
+		rawItem+`{"media":`+photoPost("3400000000000000088", "DAbcBoth88", mayaFeed, `null`, "")+
+			`,"explore_story":{"id":"x","title":"Suggested for you"},"__typename":"XDTFeedItem"}`,
+		rawItem+`{"media":`+photoPost("3400000000000000087", "DAbcStub87", mayaFeed, `null`, "")+
+			`,"ad":{"__typename":"XDTAd","ad_id":null},"__typename":"XDTFeedItem"}`,
+		rawItem+`{"media":`+photoPost("3400000000000000086", "DAbcStub86", mayaFeed, `null`, "")+
+			`,"explore_story":{"__typename":"XDTExploreStory"},"__typename":"XDTFeedItem"}`,
+		rawItem+`{"media":`+photoPost("3400000000000000085", "DAbcList85", mayaFeed, `null`, "")+
+			`,"ad":[null],"tracking_info":{"x":1},"__typename":"XDTFeedItem"}`,
+		// What a row says about ads isn't an ad without one's id or items.
+		rawItem+`{"media":`+photoPost("3400000000000000083", "DAbcInfo83", mayaFeed, `null`, "")+
+			`,"ad":{"__typename":"XDTAdInfo","tracking_token":"abc"},"__typename":"XDTFeedItem"}`)})
+	posts, _ := load(t, h, false)
+	var got []string
+	for _, p := range posts {
+		got = append(got, fmt.Sprintf("%s:%v", strings.TrimPrefix(p.URL, "https://www.instagram.com/p/"), p.Suggested))
+	}
+	if want := []string{"DAbcBoth88/:true", "DAbcStub87/:false", "DAbcStub86/:false", "DAbcList85/:false", "DAbcInfo83/:false"}; !slices.Equal(got, want) {
+		t.Errorf("got %v", got)
+	}
+}
+
+func TestPostsUnderMediaAsAListAreSearched(t *testing.T) {
+	h, _ := feedHarness(t, map[string][]byte{"": feedPageJSON(false, "",
+		rawItem+`{"media":[`+sugg(21, "")+`,`+sugg(22, "")+`],"__typename":"XDTFeedItem"}`,
+		rawItem+`{"media":[`+sugg(23, "")+`],"explore_story":{"id":"x"},"__typename":"XDTFeedItem"}`)})
+	posts, _ := load(t, h, false)
+	// Followed accounts' unless the row says they're suggested.
+	if len(posts) != 3 || posts[0].Suggested || posts[1].Suggested || !posts[2].Suggested {
+		t.Errorf("got %+v", posts)
+	}
+}
+
+func TestAPageBeforeAStaleTokenPartIsAPage(t *testing.T) {
+	body := append([]byte(`{"extensions":{"is_final":false}}`+"\n"), feedPageJSON(false, "", photoPost("3400000000000000082", "DAbcPage82", mayaFeed, `null`, ""))...)
+	body = append(body, "\n"+`{"errors":[{"code":1357004}]}`...)
+	h, _ := feedHarness(t, map[string][]byte{"": body})
+	if posts, _ := load(t, h, false); len(posts) != 1 || h.api.count("ReloadIndex") != 0 || h.api.count("FeedTimeline") != 1 {
+		t.Errorf("got %d posts after %d reloads", len(posts), h.api.count("ReloadIndex"))
+	}
+}
+
+func TestAFieldOfAnOddTypeLeavesThePageRead(t *testing.T) {
+	page, err := parseFeed([]byte(`{"data":{"xdt_api__v1__feed__timeline__connection":{"edges":"odd","page_info":{"has_next_page":true,"end_cursor":"c1"}}}}` + "\n" + `{"extensions":{}}`))
+	if err != nil || page.next != "c1" || !page.more || page.parts != 2 {
+		t.Errorf("got %+v, %v", page, err)
+	}
+	// One of an odd type before the page: the page is still found.
+	page, err = parseFeed([]byte(`{"data":"x","extensions":{}}` + "\n" + string(feedPageJSON(true, "c2"))))
+	if err != nil || page.next != "c2" {
+		t.Errorf("got %+v, %v", page, err)
+	}
+}
+
+func TestAnAnswerInSeveralPartsGivesItsPage(t *testing.T) {
+	page := feedPageJSON(false, "", photoPost("3400000000000000089", "DAbcPart89", mayaFeed, `null`, ""))
+	for name, body := range map[string][]byte{
+		"the page, then a part sent later": append(append(page, '\n'), `{"label":"x","path":["a"],"data":{"id":"1"}}`...),
+		"something else, then the page":    append([]byte(`{"extensions":{"is_final":false}}`+"\n"), page...),
+		"the page, then what doesn't read": append(append([]byte{}, page...), `{"cut`...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _ := feedHarness(t, map[string][]byte{"": body})
+			if posts, _ := load(t, h, false); len(posts) != 1 {
+				t.Errorf("got %d posts", len(posts))
+			}
+		})
+	}
+}
+
+func TestStaleTokensInAnAnswerOfSeveralPartsAreSeen(t *testing.T) {
+	stale := []byte(`{"errors":[{"message":"Sorry","code":1357004}],"data":null}` + "\n" + `{"extensions":{"is_final":true}}`)
+	h := newHarness(t)
+	h.b.feed.gap = time.Millisecond
+	h.api.reload = func(context.Context) (bool, error) { return false, nil }
+	h.api.feed = func(string) ([]byte, error) { return stale, nil }
+	h.login(mailbox(t, "", false))
+	_, _, err := h.b.LoadFeed(context.Background(), 10, false, backend.Box{}, "")
+	// Not reloaded (instameow did lately, so its tokens are these): not
+	// asked again, and told as tokens out of date, not as an answer that
+	// didn't read.
+	if h.api.count("ReloadIndex") != 1 || h.api.count("FeedTimeline") != 1 || !errors.Is(err, errFeedStale) {
+		t.Errorf("%v after %d requests", err, h.api.count("FeedTimeline"))
+	}
+}
+
+func TestAReloadThatFailsIsntTriedWithEveryPage(t *testing.T) {
+	stale := []byte(`for (;;);{"__ar":1,"error":1357004,"errorSummary":"Sorry, something went wrong","payload":null}`)
+	h := newHarness(t)
+	h.b.feed.gap = time.Millisecond
+	h.api.reload = func(context.Context) (bool, error) { return false, errors.New("the page didn't load") }
+	h.api.feed = func(string) ([]byte, error) { return stale, nil }
+	h.login(mailbox(t, "", false))
+	for range 3 {
+		if _, _, err := h.b.LoadFeed(context.Background(), 10, false, backend.Box{}, ""); !errors.Is(err, errFeedStale) {
+			t.Fatalf("got %v", err)
+		}
+	}
+	if n := h.api.count("ReloadIndex"); n != 1 {
+		t.Errorf("tried to reload %d times", n)
+	}
+	// Another login tries again.
+	h.login(mailbox(t, "", false))
+	h.b.LoadFeed(context.Background(), 10, false, backend.Box{}, "")
+	if n := h.api.count("ReloadIndex"); n != 2 {
+		t.Errorf("after another login, tried to reload %d times in all", n)
+	}
+}
+
+func TestStaleTokensWithAnErrorStatusReloadToo(t *testing.T) {
+	stale := []byte(`for (;;);{"__ar":1,"error":1357004,"errorSummary":"Sorry, something went wrong","payload":null}`)
+	good := feedPageJSON(false, "", photoPost("3400000000000000084", "DAbcFour84", mayaFeed, `null`, ""))
+	h := newHarness(t)
+	h.b.feed.gap = time.Millisecond
+	reloaded := false
+	h.api.reload = func(context.Context) (bool, error) { reloaded = true; return true, nil }
+	h.api.feed = func(string) ([]byte, error) {
+		if reloaded {
+			return good, nil
+		}
+		return stale, fmt.Errorf("%w 400", httpclient.ErrUnexpectedError)
+	}
+	h.login(mailbox(t, "", false))
+	if posts, _, err := h.b.LoadFeed(context.Background(), 10, false, backend.Box{}, ""); err != nil || len(posts) != 1 {
+		t.Errorf("got %d posts, %v", len(posts), err)
+	}
+}
+
+func TestAnErrorStatusSaysWhatItsAnswerSays(t *testing.T) {
+	log := &logBuffer{}
+	hlog.SetOutput(log)
+	t.Cleanup(func() { hlog.SetOutput(io.Discard) })
+	h := newHarness(t)
+	h.b.feed.gap = time.Millisecond
+	h.api.feed = func(string) ([]byte, error) {
+		return []byte(`for (;;);{"__ar":1,"error":1357001,"errorSummary":"Not Logged In"}`), fmt.Errorf("%w 401", httpclient.ErrUnexpectedError)
+	}
+	h.api.feedInfo = answerInfo{status: 401, contentType: "application/x-javascript", host: "www.instagram.com", path: feedPath}
+	h.login(mailbox(t, "", false))
+	if _, _, err := h.b.LoadFeed(context.Background(), 10, false, backend.Box{}, ""); !errors.Is(err, errSessionEnded) {
+		t.Errorf("got %v", err)
+	}
+	if line := log.String(); !strings.Contains(line, "feed refused") || !strings.Contains(line, "status=401") || !strings.Contains(line, "code=1357001") {
+		t.Errorf("log %q", line)
+	}
+}
+
+func TestStaleTokensBesideAnEmptyFeedReload(t *testing.T) {
+	stale := []byte(`{"data":{"xdt_api__v1__feed__timeline__connection":null},"errors":[{"message":"Sorry","code":1357004}]}`)
+	h := newHarness(t)
+	h.b.feed.gap = time.Millisecond
+	h.api.reload = func(context.Context) (bool, error) { return false, nil }
+	h.api.feed = func(string) ([]byte, error) { return stale, nil }
+	h.login(mailbox(t, "", false))
+	if _, _, err := h.b.LoadFeed(context.Background(), 10, false, backend.Box{}, ""); !errors.Is(err, errFeedStale) || h.api.count("ReloadIndex") != 1 {
+		t.Errorf("got %v after %d reloads", err, h.api.count("ReloadIndex"))
+	}
+}
+
+func TestAReloadThatFindsTheSessionOverSaysSo(t *testing.T) {
+	stale := []byte(`for (;;);{"__ar":1,"error":1357004,"errorSummary":"Sorry, something went wrong","payload":null}`)
+	h := newHarness(t)
+	h.b.feed.gap = time.Millisecond
+	h.api.reload = func(context.Context) (bool, error) {
+		return false, fmt.Errorf("failed to load inbox: %w", httpclient.RedirectedError{Type: httpclient.ErrCheckpointRequired})
+	}
+	h.api.feed = func(string) ([]byte, error) { return stale, nil }
+	h.login(mailbox(t, "", false))
+	if _, _, err := h.b.LoadFeed(context.Background(), 10, false, backend.Box{}, ""); !errors.Is(err, errCheckpoint) {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestLeavingTheFeedDoesntCallOffAReload(t *testing.T) {
+	stale := []byte(`for (;;);{"__ar":1,"error":1357004,"errorSummary":"Sorry, something went wrong","payload":null}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := newHarness(t)
+	h.b.feed.gap = time.Millisecond
+	h.api.reload = func(rctx context.Context) (bool, error) {
+		cancel() // tuimeta stops waiting while the page loads
+		if rctx.Err() != nil {
+			t.Error("the reload was called off with the load")
+		}
+		return true, nil
+	}
+	h.api.feed = func(string) ([]byte, error) { return stale, nil }
+	h.login(mailbox(t, "", false))
+	if _, _, err := h.b.LoadFeed(ctx, 10, false, backend.Box{}, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestAnOddFieldCostsOnlyItsOwnPost(t *testing.T) {
 	h, _ := feedHarness(t, map[string][]byte{
 		"": feedPageJSON(false, "",
@@ -356,32 +655,43 @@ func TestTheFeedRequestAsksForPagesAndNothingAboutViews(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	forms := func() []url.Values {
-		var out []url.Values
+	asked := func() []feedCall {
+		var out []feedCall
 		h.api.mu.Lock()
 		defer h.api.mu.Unlock()
 		for _, c := range h.api.calls {
 			if c.name == "FeedTimeline" {
-				out = append(out, c.req.(url.Values))
+				out = append(out, c.req.(feedCall))
 			}
 		}
 		return out
 	}
-	allowed := []string{"device_id", "is_async_ads_double_request", "is_async_ads_in_headload_enabled", "is_async_ads_rti", "rti_delivery_backend", "max_id"}
-	check := func(form url.Values, maxID string) {
+	allowed := []string{"after", "before", "data", "first", "last", "variant"}
+	allowedData := []string{"device_id", "is_async_ads_double_request", "is_async_ads_in_headload_enabled", "is_async_ads_rti", "rti_delivery_backend"}
+	check := func(v feedCall, after string) {
 		t.Helper()
-		for k := range form {
-			if !slices.Contains(allowed, k) {
+		for k := range v {
+			if !slices.Contains(allowed, k) && !strings.HasPrefix(k, "__relay_internal__pv__") {
 				t.Errorf("the request says %s", k)
 			}
 		}
-		for _, k := range []string{"is_async_ads_double_request", "is_async_ads_in_headload_enabled", "is_async_ads_rti", "rti_delivery_backend"} {
-			if form.Get(k) != "0" {
-				t.Errorf("%s = %q", k, form.Get(k))
+		data, _ := v["data"].(map[string]any)
+		for k, val := range data {
+			if !slices.Contains(allowedData, k) {
+				t.Errorf("the request's data says %s", k)
+			} else if k != "device_id" && val != "0" {
+				t.Errorf("%s = %v", k, val)
 			}
 		}
-		if form.Get("device_id") != "6B3F-DEVICE-UUID" || form.Get("max_id") != maxID || form.Has("max_id") != (maxID != "") {
-			t.Errorf("form %v", form)
+		if data["device_id"] != "6B3F-DEVICE-UUID" || v["first"] != float64(feedFirst) || v["variant"] != "home" ||
+			v["before"] != nil || v["last"] != nil {
+			t.Errorf("variables %v", v)
+		}
+		if got, ok := v["after"].(string); (after == "" && v["after"] != nil) || (after != "" && (!ok || got != after)) {
+			t.Errorf("after %v, want %q", v["after"], after)
+		}
+		if _, ok := v["after"]; !ok {
+			t.Error("no after: the website sends null for the first page")
 		}
 	}
 
@@ -389,27 +699,27 @@ func TestTheFeedRequestAsksForPagesAndNothingAboutViews(t *testing.T) {
 	if len(posts) != 2 || !more {
 		t.Fatalf("first page: %d, more %v", len(posts), more)
 	}
-	check(forms()[0], "")
+	check(asked()[0], "")
 	again, more := load(t, h, false)
 	if len(again) != 2 || more {
 		t.Fatalf("second page: %d, more %v", len(again), more)
 	}
-	check(forms()[1], "QVFDcursor1")
+	check(asked()[1], "QVFDcursor1")
 	// The post on both pages keeps its id.
 	if again[0].ID != posts[1].ID || again[1].ID == posts[0].ID || again[1].ID == posts[1].ID {
 		t.Errorf("ids %d %d then %d %d", posts[0].ID, posts[1].ID, again[0].ID, again[1].ID)
 	}
 	// At the end: nothing more is asked for.
 	none, more := load(t, h, false)
-	if len(none) != 0 || more || none == nil || len(forms()) != 2 {
-		t.Errorf("after the end: %v, more %v, %d requests", none, more, len(forms()))
+	if len(none) != 0 || more || none == nil || len(asked()) != 2 {
+		t.Errorf("after the end: %v, more %v, %d requests", none, more, len(asked()))
 	}
 	// A fresh load starts at the top again, with the same ids.
 	top, more := load(t, h, true)
-	if len(top) != 2 || !more || top[0].ID != posts[0].ID || len(forms()) != 3 {
+	if len(top) != 2 || !more || top[0].ID != posts[0].ID || len(asked()) != 3 {
 		t.Fatalf("fresh: %+v, more %v", top, more)
 	}
-	check(forms()[2], "")
+	check(asked()[2], "")
 	// Nothing else went to Instagram: no marking, liking or view logging.
 	noCalls(t, h.api, "MarkRead", "MarkReadValidation", "SendReaction", "SendMessage", "SetTyping")
 }
@@ -490,6 +800,7 @@ func TestAFeedRefusalSaysWhatToDo(t *testing.T) {
 		{"something else", fail("oops"), nil, proto.Err(proto.NetworkError, errFeed)},
 		{"no network", nil, httpclient.ErrRequestFailed, proto.Err(proto.NetworkError, errFeed)},
 		{"a page that isn't JSON", []byte("<!DOCTYPE html><html>"), nil, errFeedAnswer},
+		{"a refusal behind Meta's guard", []byte(`for (;;);{"message":"checkpoint_required","status":"fail"}`), nil, errCheckpoint},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -542,19 +853,41 @@ func TestTheFeedNeedsTheAccountConnected(t *testing.T) {
 }
 
 func TestFeedHeadersAreTheWebPagesOwn(t *testing.T) {
-	h := http.Header{}
-	feedHeaders(h, "https://www.instagram.com")
-	want := map[string]string{
-		"X-Requested-With": "XMLHttpRequest", "Origin": "https://www.instagram.com", "Referer": "https://www.instagram.com/",
-		"Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin",
+	cases := []struct {
+		set  func(http.Header, string)
+		want map[string]string
+	}{
+		// A post's comments and media info: GETs from the page.
+		{feedHeaders, map[string]string{
+			"X-Requested-With": "XMLHttpRequest", "Origin": "https://www.instagram.com", "Referer": "https://www.instagram.com/",
+			"Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin",
+		}},
+		// The feed query, from the home page, naming itself.
+		{feedQueryHeaders, map[string]string{
+			"Origin": "https://www.instagram.com", "Referer": "https://www.instagram.com/",
+			"Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin",
+			"X-Fb-Friendly-Name": "PolarisFeedRootPaginationCachedQuery_subscribe",
+			"X-Root-Field-Name":  "xdt_api__v1__feed__timeline__connection",
+		}},
 	}
-	for k, v := range want {
-		if h.Get(k) != v {
-			t.Errorf("%s = %q", k, h.Get(k))
+	for _, c := range cases {
+		h := http.Header{}
+		c.set(h, "https://www.instagram.com")
+		for k, v := range c.want {
+			if h.Get(k) != v {
+				t.Errorf("%s = %q", k, h.Get(k))
+			}
+		}
+		if len(h) != len(c.want) {
+			t.Errorf("headers %v", h)
 		}
 	}
-	if len(h) != len(want) {
-		t.Errorf("headers %v", h)
+}
+
+func TestTheFeedIsAskedForByAQuery(t *testing.T) {
+	// Its name is a query's: it reads, and changes nothing.
+	if !strings.HasSuffix(strings.TrimSuffix(feedQuery, "_subscribe"), "Query") || strings.Contains(feedQuery, "Mutation") {
+		t.Errorf("%s isn't a query", feedQuery)
 	}
 }
 

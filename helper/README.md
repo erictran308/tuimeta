@@ -142,11 +142,31 @@ What goes to Instagram without tuimeta asking, and why it's kept:
   stays unread.
 - Answering a message request accepts it first
   (`useIGDirectAcceptMessageRequestMutation`), as Instagram requires.
-- The home feed (`load_feed`) is the one request instagram.com's home page
-  makes for it: `POST https://www.instagram.com/api/v1/feed/timeline/`, a
-  page at a time, with the session's cookies and `ig_did` as `device_id`,
-  the four `is_async_ads_*`/`rti_delivery_backend` fields at `0`, and from
-  the second page on `max_id` (the page before's `next_max_id`). The web
+- The home feed (`load_feed`) is the query instagram.com's home page
+  sends for it: `POST https://www.instagram.com/graphql/query`,
+  `PolarisFeedRootPaginationCachedQuery_subscribe` (persisted document
+  `29614052288226084`, answered in `xdt_api__v1__feed__timeline__connection`),
+  a page of 12 rows at a time, with the session's cookies and the page
+  tokens instameow keeps from the page it loaded at login (`fb_dtsg`, `lsd`
+  and the rest, as its own GraphQL requests send them). Its variables are
+  the website's: `ig_did` as `data.device_id`, the four
+  `is_async_ads_*`/`rti_delivery_backend` fields at `0`, `variant` `home`,
+  the website's relay flags, and `after`, null for the first page (the
+  website has that one in the home page itself) and then the page before's
+  `end_cursor`. Until November 2026 (last seen working on 2026-11-19) this
+  was `POST /api/v1/feed/timeline/` with the same fields, which now answers
+  with the home page. An answer saying the page's tokens are out of date
+  (Meta's 1357004) makes instameow load its page again, as for its own
+  requests (not again within 15 minutes, and not cancelled when tuimeta
+  stops waiting), and the page is asked for once more; after a reload that
+  failed, the feed doesn't try again for 15 minutes (a new login does), and
+  one that found the session over says so. Meta's "please log in"
+  (1357001), or a redirect to the login or a challenge page, says the
+  session has ended; a rate limit,
+  checkpoint or consent named in GraphQL's errors says so too. An answer in
+  several JSON values gives the first page among them, and `helper.log`
+  counts the parts (`feed page in parts`), since what comes after it isn't
+  read. The web
   client also sends `seen_posts` and `feed_view_info`, which tell Instagram
   what you scrolled past and for how long; the helper never does, nor any
   view, impression or video-play logging, and it never likes, follows or
@@ -154,14 +174,16 @@ What goes to Instagram without tuimeta asking, and why it's kept:
   faster than anyone scrolls, and a load asks for at most three pages (only
   while the ones before had nothing to show). Ads are left out, and so are
   rows that aren't posts (suggested people, stories, "you're all caught
-  up"); a paid partnership (`sponsor_tags`) is a post of someone followed,
-  not an ad, and stays. Instagram's "Suggested for you" posts don't come as
-  `media_or_ad` items but inside other rows (`explore_story`, units of
-  several reels), whose shape isn't documented: a row is searched for media
-  dicts at most three levels down (`media_or_ad`, `media`, `clips_item`,
-  `clip`, `item` first, then any field, lists too), at most 20 a row, and
-  each found is a post marked `suggested` (ads among them still left out).
-  Rows of people to follow, stories, tags and the end mark aren't searched.
+  up"); an `ad` row is never searched, since only its first item says it's
+  an ad; a paid partnership (`sponsor_tags`) is a post of someone followed,
+  not an ad, and stays. A followed account's post is a row's `media`;
+  Instagram's "Suggested for you" posts come inside other rows
+  (`explore_story`, units of several reels), whose shape isn't documented:
+  a row is searched for media dicts at most three levels down
+  (`media_or_ad`, `media`, `clips_item`, `clip`, `item` first, then any
+  field, lists too), at most 20 a row, and each found is a post marked
+  `suggested` (ads among them still left out). Rows of people to follow,
+  stories, tags and the end mark aren't searched.
   The feed's files (pictures about 1080 px wide, videos about 720 px wide
   rather than the largest) download only on `download`, from the CDNs
   below, and stay with the other downloads; the posts and comments themselves
@@ -173,10 +195,18 @@ What goes to Instagram without tuimeta asking, and why it's kept:
   a representation's whole `BaseURL` on the CDN, as yt-dlp downloads them.
   A video with neither still comes, with no file, so its cover shows.
   `helper.log` counts, per page, the videos by where their file came from,
-  the posts left out, and the rows that weren't `media_or_ad`, as
+  the posts left out, and the rows that weren't a post's, as
   `name=rows/rows with posts`, by the row's field name when it reads as
   one of Instagram's (lower case, digits and `_`, up to 40), at most eight
-  names a line, the rest as `other`; nothing of the posts themselves.
+  names a line, the rest as `other`; nothing of the posts themselves. An
+  answer that doesn't read as a page (or holds none: GraphQL's errors) is
+  described in fixed words and
+  numbers only (`answer.go`): its status, the kind of its content type and
+  of its first bytes (`html`, `json`, `guard`, `gzip`, …), its size, where
+  a redirect took it (`same`, `login`, `challenge`, `home`, …, never the
+  address), an HTML page's kind by its title (`login`, `error`, `wait`, …),
+  and, for JSON, where it broke, how many values came before and the first
+  error's code.
 - A post's comments (`load_comments`) are the requests its page on
   instagram.com makes, GETs from that page (its address as the referer):
   `/api/v1/media/<media pk>/comments/?can_support_threading=true&permalink_enabled=false`,
