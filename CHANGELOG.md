@@ -2,6 +2,14 @@
 
 Older versions' changes are in the git log.
 
+## 0.7.1 (2026-11-21)
+
+### Fixed
+
+- **Instagram's feed loads again.** Instagram stopped answering the feed request tuimeta sent (it sent back its home page instead, shown as "Instagram's answer about the feed couldn't be read"), so tuimeta now asks the way instagram.com does today, with the same query and the same variables. As before, it reads only: nothing about what you viewed is sent. Ads are still left out, including every post of a multi-post ad. This is the helper's: rebuild it (`cd helper && go build -o ~/.cargo/bin/tuimeta-helper .`).
+- Thai text (in comments, chats or posts) no longer prints "ICU4X data error: No segmentation model for complex script: Thai" over the screen in debug builds, which also left the comments pane garbled and doubled. This is the app's: rebuild tuimeta.
+- When Instagram's answer about the feed can't be read, `helper.log` now says what came instead (its status, the kind of page, where a redirect went, an error's number), in fixed words and numbers only, never anything from the page.
+
 ## 0.7.0 (2026-11-16)
 
 ### Added
