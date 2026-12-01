@@ -25,6 +25,7 @@ import (
 	"github.com/erictran308/tuimeta/helper/internal/cookies"
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
+	"github.com/erictran308/tuimeta/helper/internal/storekey"
 )
 
 const net = proto.WhatsApp
@@ -38,6 +39,9 @@ const (
 	SweepEvery = time.Minute
 	// closeWait is how long Close waits for whatsmeow to let go.
 	closeWait = 900 * time.Millisecond
+	// storeWait bounds opening the store and reading it back (getting its
+	// key from the keychain aside: storekey.Wait).
+	storeWait = 30 * time.Second
 )
 
 // sessionFile says which device in the store is this login's.
@@ -55,6 +59,9 @@ type WhatsApp struct {
 	// dial connects a device (connectDevice); tests replace it, so they
 	// never reach WhatsApp.
 	dial func(gen int, dev *store.Device) error
+	// wipe deletes everything kept in the session folder (tests make it
+	// fail).
+	wipe func() error
 
 	mu   sync.Mutex
 	base context.Context
@@ -98,7 +105,14 @@ type WhatsApp struct {
 	edits     map[string][]heldEdit // edits of messages not here yet, by editKey
 	editOrder []string              // edits' keys, oldest first
 	trimmed   []trim                // shown messages the store's bound took: their files go at Close
-	keeping   sync.WaitGroup        // an unlinked device's store being opened (sweepKept)
+	// opening counts the stores being opened (resume, sweepKept, Link): a
+	// wipe waits for none to be left (opened is signalled when none is),
+	// so it never wipes the folder under one, nor has one make it again
+	// after. A count under w.mu, not a WaitGroup: a link counts its own
+	// while a logout may still be waking from its wait.
+	opening int
+	opened  *sync.Cond
+	wipes   int // logouts and new links so far, which wipe the folder
 }
 
 var (
@@ -113,6 +127,8 @@ func newWhatsApp(deps backend.Deps) *WhatsApp {
 	describeDevice()
 	w := &WhatsApp{d: deps, now: time.Now, base: context.Background()}
 	w.dial = w.connectDevice
+	w.wipe = deps.Session.Wipe
+	w.opened = sync.NewCond(&w.mu)
 	w.life, w.stop = context.WithCancel(w.base)
 	w.reset()
 	return w
@@ -154,13 +170,13 @@ func (w *WhatsApp) Start(ctx context.Context) {
 	if ok && err == nil && s.Device == "" && s.Version > 0 {
 		// The phone unlinked this device: what's kept stays until the user
 		// logs out or links again, less what disappears meanwhile.
-		life, gen := w.life, w.gen
-		w.keeping.Add(1)
+		life, gen, wipes := w.life, w.gen, w.wipes
+		w.opening++
 		w.mu.Unlock()
 		w.d.Events.Account(net, proto.Errored, 0, "", unlinked)
 		hlog.Go("whatsapp sweep kept", func() {
-			defer w.keeping.Done()
-			w.sweepKept(life, gen)
+			defer w.openEnded()
+			w.sweepKept(life, gen, wipes)
 		})
 		return
 	}
@@ -169,23 +185,38 @@ func (w *WhatsApp) Start(ctx context.Context) {
 		w.d.Events.Account(net, proto.LoggedOut, 0, "", "")
 		return
 	}
-	gen, life := w.gen, w.life
+	// The wipes so far are taken with the count of stores being opened,
+	// so a logout after it, before resume runs, is seen.
+	gen, life, wipes := w.gen, w.life, w.wipes
+	w.opening++
 	w.mu.Unlock()
 	w.d.Events.Account(net, proto.Connecting, 0, "", "")
-	hlog.Go("whatsapp resume", func() { w.resume(life, gen, s) })
+	hlog.Go("whatsapp resume", func() { w.resume(life, gen, wipes, s) })
 }
 
 // resume opens the kept device and connects it; whatsmeow keeps trying
-// while the network is the problem.
-func (w *WhatsApp) resume(life context.Context, gen int, s savedSession) {
-	ctx, cancel := context.WithTimeout(life, 30*time.Second)
-	defer cancel()
-	st, err := w.open(ctx)
+// while the network is the problem. Start counted it in w.opening, until
+// the store it opens is the account's or closed: a logout's wipe waits for
+// that, so the folder isn't wiped under it, nor made again by it after.
+// Without the store's key it doesn't connect: WhatsApp would hand it
+// messages it couldn't keep, which once acknowledged WhatsApp has no copy
+// of. (Not acknowledged, whatsmeow would keep them decrypted in its own
+// table, in the clear, until a run took them.) Not connected, they wait on
+// WhatsApp's servers for a run with the key, as for a device that's off.
+func (w *WhatsApp) resume(life context.Context, gen, wipes int, s savedSession) {
+	opened := sync.OnceFunc(w.openEnded)
+	defer opened()
+	st, trouble, err := w.openKeyed(life, wipes)
+	if errors.Is(err, errGivenUp) {
+		return
+	}
 	if err != nil {
 		hlog.Error("whatsapp: can't open the store", hlog.Kind(err))
 		w.d.Events.Account(net, proto.Errored, 0, "", "tuimeta can't read what it kept for WhatsApp; log out and link it again.")
 		return
 	}
+	ctx, cancel := context.WithTimeout(life, storeWait)
+	defer cancel()
 	jid, _ := waTypes.ParseJID(s.Device)
 	dev, err := st.container.GetDevice(ctx, jid)
 	if err != nil || dev == nil {
@@ -205,23 +236,93 @@ func (w *WhatsApp) resume(life context.Context, gen int, s savedSession) {
 	w.loadKept(ctx)
 	w.watch(st)
 	w.mu.Unlock()
+	opened()
+	if st.mode == storekey.NoKey {
+		w.d.Events.Account(net, proto.Errored, 0, "", noKeyToConnect(trouble))
+		return
+	}
+	w.tellKeyTrouble(trouble)
 	if err := w.dial(gen, dev); err != nil {
 		hlog.Info("whatsapp: can't connect yet", hlog.Kind(err))
 	}
 }
 
+// noKeyToConnect is what to say when WhatsApp isn't connected for want of
+// the store's key (trouble says why).
+func noKeyToConnect(trouble error) string {
+	switch {
+	case errors.Is(trouble, storekey.ErrRefused):
+		return "WhatsApp isn't connected: the macOS Keychain didn't give tuimeta the key to the chats it keeps, and new messages couldn't be kept. They wait on WhatsApp's servers: unlock your login keychain, then restart tuimeta."
+	case errors.Is(trouble, storekey.ErrUnsearched):
+		return "WhatsApp isn't connected: tuimeta can't look in your macOS Keychain for the key to the chats it keeps (your default keychain is missing or isn't searched). New messages wait on WhatsApp's servers: check Keychain Access, then restart tuimeta."
+	}
+	return "WhatsApp isn't connected: tuimeta couldn't set up its store of WhatsApp chats, and new messages couldn't be kept. They wait on WhatsApp's servers: restart tuimeta to try again."
+}
+
 // unlinked is what to do once the phone no longer has this device.
 const unlinked = "WhatsApp unlinked tuimeta (from the phone's Linked devices, or after weeks unused): link it again with :login."
 
-// open opens the store in the session folder.
-func (w *WhatsApp) open(ctx context.Context) (*waStore, error) {
+// errGivenUp is a store opened for a login a logout or a new link gave up
+// meanwhile, or as the helper quits.
+var errGivenUp = errors.New("given up while the store opened")
+
+// openKeyed opens the store in the session folder, with its key from the
+// keychain (unlock, whose trouble it returns: the store's mode says what
+// came of it), and deletes what an older run kept past its bounds or its
+// time. life ends with the login (a logout, a new link, quitting): getting
+// the key, whose password dialog takes a person a while, is given up with
+// it, and isn't counted in storeWait. wipes is how many logouts and new
+// links there had been when this open was counted in w.opening: one more
+// since means the folder is wiped once this lets go, so the store is closed,
+// a key made for it deleted (nothing would name it), and errGivenUp said, as
+// it is when life ended.
+func (w *WhatsApp) openKeyed(life context.Context, wipes int) (_ *waStore, trouble, err error) {
 	path, err := w.d.Session.Path(storeFile)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	wipedSince := func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.wipes != wipes
+	}
+	ctx, cancel := context.WithTimeout(life, storeWait)
 	st, err := openStore(ctx, path)
+	before := ""
+	if err == nil {
+		before, _ = st.keyID(ctx)
+	}
+	cancel()
 	if err != nil {
-		return nil, err
+		if life.Err() != nil || wipedSince() {
+			return nil, nil, errGivenUp // which is why it failed
+		}
+		return nil, nil, err
+	}
+	trouble = w.unlock(life, st)
+	if wiped := wipedSince(); wiped || life.Err() != nil {
+		if wiped {
+			after, done := context.WithTimeout(context.Background(), 10*time.Second)
+			if id, _ := st.keyID(after); id != "" && id != before {
+				storeKeys.Forget(after, w.d.Keychain, id)
+			}
+			done()
+		}
+		_ = st.Close()
+		return nil, nil, errGivenUp
+	}
+	ctx, cancel = context.WithTimeout(life, storeWait)
+	defer cancel()
+	// Messages that went unread (their key lost, or they didn't open) took
+	// what names their downloads with them: what's downloaded goes, before
+	// anything is shown (file ids go too), and is downloaded again when
+	// asked for.
+	if dropped, err := st.dropped(ctx); err == nil && dropped && w.d.Downloads != nil {
+		if err := w.d.Downloads.Forget(net); err != nil {
+			hlog.Warn("whatsapp: can't delete downloads", hlog.Kind(err))
+		} else if err := st.clearDropped(ctx); err != nil {
+			hlog.Warn("whatsapp: can't note downloads deleted", hlog.Kind(err))
+		}
 	}
 	if err := st.container.LIDMap.FillCache(ctx); err != nil {
 		hlog.Warn("whatsapp: can't read the id map", hlog.Kind(err))
@@ -261,7 +362,7 @@ func (w *WhatsApp) open(ctx context.Context) (*waStore, error) {
 			_ = os.Remove(f)
 		}
 	}
-	return st, nil
+	return st, trouble, nil
 }
 
 // watch runs the disappearing-message sweep for as long as st is the open
@@ -283,17 +384,16 @@ func (w *WhatsApp) scrubbed() {
 	w.st.checkpoint(ctx)
 }
 
-// sweepKept opens the store of a device the phone unlinked (life and gen
-// are of the run that found it so), deleting what disappeared meanwhile,
-// and keeps it open so what's kept goes on disappearing on time, until the
-// user logs out or links again.
-func (w *WhatsApp) sweepKept(life context.Context, gen int) {
-	ctx, cancel := context.WithTimeout(life, 30*time.Second)
-	st, err := w.open(ctx)
-	cancel()
+// sweepKept opens the store of a device the phone unlinked (life, gen and
+// wipes are of the run that found it so), deleting what disappeared
+// meanwhile, and keeps it open so what's kept goes on disappearing on time,
+// until the user logs out or links again.
+func (w *WhatsApp) sweepKept(life context.Context, gen, wipes int) {
+	st, trouble, err := w.openKeyed(life, wipes)
 	if err != nil {
 		return
 	}
+	w.tellKeyTrouble(trouble)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed || w.gen != gen || w.st != nil || life.Err() != nil {
@@ -419,7 +519,7 @@ func (w *WhatsApp) Close() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		w.keeping.Wait()
+		w.openingsDone()
 		if cli != nil {
 			cli.Disconnect()
 		}
@@ -448,6 +548,7 @@ func (w *WhatsApp) Logout(ctx context.Context) error {
 	w.life, w.stop = context.WithCancel(w.base)
 	w.cli, w.st = nil, nil
 	w.gen++
+	w.wipes++
 	w.reset()
 	w.mu.Unlock()
 
@@ -469,15 +570,61 @@ func (w *WhatsApp) Logout(ctx context.Context) error {
 		// removed from here any more.
 		w.d.Events.Error(net, "tuimeta couldn't reach WhatsApp to unlink itself; remove it in the phone's Linked devices.")
 	}
-	if st != nil {
-		_ = st.Close()
-	}
-	w.keeping.Wait() // an unlinked device's store being opened is closed first
-	if err := w.d.Session.Wipe(); err != nil {
+	// The store's key goes from the keychain with the store: named now,
+	// deleted once everything else has gone, as a locked keychain asks for
+	// its password to delete too, which mustn't hold the rest up.
+	// A store the wipe left keeps its key: without it, the next start
+	// would take the key for lost, not the logout for unfinished.
+	keyID := w.closeStore(st)
+	if err := w.wipe(); err != nil {
 		hlog.Error("whatsapp: can't wipe session", hlog.Kind(err))
+		if path, perr := w.d.Session.Path(storeFile); perr != nil {
+			keyID = ""
+		} else if _, serr := os.Lstat(path); !errors.Is(serr, os.ErrNotExist) {
+			keyID = ""
+		}
 	}
 	w.d.Events.Account(net, proto.LoggedOut, 0, "", "")
+	storeKeys.Forget(context.Background(), w.d.Keychain, keyID)
 	return nil
+}
+
+// closeStore closes st (the open store, or nil), and waits for a store
+// being opened to be closed, before the folder is wiped, and returns the id
+// of the store's own key in the keychain, for the wipe to delete after.
+// When st can't say (a link that failed closed it meanwhile), the file is
+// asked: it's still there.
+func (w *WhatsApp) closeStore(st *waStore) string {
+	keyID := ""
+	if st != nil {
+		keyID = w.storeKeyID(st)
+		_ = st.Close()
+	}
+	w.openingsDone()
+	if keyID == "" {
+		keyID = w.storeKeyID(nil)
+	}
+	return keyID
+}
+
+// openEnded counts a store being opened as done with: it's the account's,
+// or closed; w.mu isn't held.
+func (w *WhatsApp) openEnded() {
+	w.mu.Lock()
+	w.opening--
+	if w.opening == 0 {
+		w.opened.Broadcast()
+	}
+	w.mu.Unlock()
+}
+
+// openingsDone waits until no store is being opened; w.mu isn't held.
+func (w *WhatsApp) openingsDone() {
+	w.mu.Lock()
+	for w.opening > 0 {
+		w.opened.Wait()
+	}
+	w.mu.Unlock()
 }
 
 // LoginCookies isn't how WhatsApp logs in (the server never calls it).

@@ -24,6 +24,7 @@ import (
 
 	"github.com/erictran308/tuimeta/helper/internal/backend"
 	"github.com/erictran308/tuimeta/helper/internal/ids"
+	"github.com/erictran308/tuimeta/helper/internal/keychain"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
 	"github.com/erictran308/tuimeta/helper/internal/session"
 )
@@ -356,6 +357,8 @@ type harness struct {
 	wa   *fakeWA
 	deps backend.Deps
 	dir  string
+	// opened is what was said as the store opened, before rec was reset.
+	opened []any
 }
 
 // newHarness is a linked, connected account with the test's contacts, its
@@ -374,6 +377,13 @@ func newHarnessIn(t *testing.T, dir string) *harness {
 // are dl's (none if nil), from the moment the store opens.
 func newHarnessAt(t *testing.T, dir string, now time.Time, dl backend.Downloads) *harness {
 	t.Helper()
+	return newHarnessWith(t, dir, now, dl, nil)
+}
+
+// newHarnessWith is newHarnessAt whose store's key is kept in kc (none, as
+// off macOS, if nil).
+func newHarnessWith(t *testing.T, dir string, now time.Time, dl backend.Downloads, kc keychain.Keychain) *harness {
+	t.Helper()
 	HistoryWait = 50 * time.Millisecond
 	lookupSettle = time.Millisecond
 	rec := &recorder{}
@@ -386,6 +396,7 @@ func newHarnessAt(t *testing.T, dir string, now time.Time, dl backend.Downloads)
 	deps := backend.Deps{
 		Events: events, IDs: idStore, Messages: msgs, Files: ids.NewFiles(),
 		Outbox: backend.NewOutbox(events, msgs), Session: session.New(dir, proto.WhatsApp), Downloads: dl,
+		Keychain: kc,
 	}
 	w := newWhatsApp(deps)
 	w.now = func() time.Time { return now }
@@ -393,10 +404,11 @@ func newHarnessAt(t *testing.T, dir string, now time.Time, dl backend.Downloads)
 		t.Error("the test tried to connect to WhatsApp")
 		return errNotConnected
 	}
-	st, err := w.open(context.Background())
+	st, trouble, err := w.openKeyed(context.Background(), w.wipes)
 	if err != nil {
 		t.Fatal(err)
 	}
+	w.tellKeyTrouble(trouble)
 	t.Cleanup(func() { st.Close() })
 	// Registered after the store's close, so it runs before it.
 	t.Cleanup(func() { w.Close() })
@@ -422,6 +434,7 @@ func newHarnessAt(t *testing.T, dir string, now time.Time, dl backend.Downloads)
 	w.loadKept(context.Background())
 	w.mu.Unlock()
 	w.becameReady(w.gen)
+	h.opened = rec.all()
 	rec.reset()
 	return h
 }

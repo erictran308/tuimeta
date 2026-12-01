@@ -597,8 +597,10 @@ func (m *Messenger) unsentIn(changes []*events.FBMessage, msg *message) bool {
 }
 
 // fetchBackup asks the backup for the page of c's messages before the
-// oldest it has (or before those this device received) and applies it.
-func (m *Messenger) fetchBackup(ctx context.Context, key int64, limit int, gap bool) error {
+// oldest it has (or before those this device received) and applies it. It
+// reports whether a page was read: with no backup to read (it closed, or
+// the chat's has nothing more), there's none, and no error either.
+func (m *Messenger) fetchBackup(ctx context.Context, key int64, limit int, gap bool) (bool, error) {
 	// One page of a chat at a time (its span moves with each); other chats'
 	// go on meanwhile, so a slow page holds up only its own chat.
 	lock := m.pageLock(key)
@@ -609,12 +611,12 @@ func (m *Messenger) fetchBackup(ctx context.Context, key int64, limit int, gap b
 	api := m.backupClient()
 	if c == nil || !c.backupMore || len(c.backupSpans) == 0 || !m.backupOpen() || c.kindUnknown() {
 		m.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	if api == nil {
 		// Reconnecting: what's here answers for now (History).
 		m.mu.Unlock()
-		return errNotConnected
+		return false, errNotConnected
 	}
 	dev, self, gen, bgen := m.backup, m.self, m.gen, m.backupGen
 	// A gap's (the first), or going back from the oldest here (the last).
@@ -626,7 +628,7 @@ func (m *Messenger) fetchBackup(ctx context.Context, key int64, limit int, gap b
 		span = *back
 	default:
 		m.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	before := span.cursor
 	thread, isGroup := c.netID(), c.kind == proto.Group
@@ -669,20 +671,20 @@ func (m *Messenger) fetchBackup(ctx context.Context, key int64, limit int, gap b
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.gen != gen || m.backupGen != bgen {
-		return nil // logged out, or the backup changed, while it came
+		return false, nil // logged out, or the backup changed, while it came
 	}
 	if c = m.chats[key]; c == nil {
-		return nil
+		return false, nil
 	}
 	switch {
 	case errors.Is(err, errBackupNoThread):
 		c.stopBackup()
-		return nil
+		return false, nil
 	case errors.Is(err, errBackupGone):
 		m.closeBackup(c)
-		return errBackupClosed
+		return false, errBackupClosed
 	case errors.Is(err, errBackupBusy):
-		return err // not a failure of the chat's: asked again next time
+		return false, err // not a failure of the chat's: asked again next time
 	case err != nil:
 		// A chat whose pages keep failing (not for want of a network: past
 		// backupPageWait each time, or Messenger answering with an error,
@@ -695,7 +697,7 @@ func (m *Messenger) fetchBackup(ctx context.Context, key int64, limit int, gap b
 				c.stopBackup()
 			}
 		}
-		return requestError(err)
+		return false, requestError(err)
 	}
 	c.backupFailures = 0
 	if page.Device != nil && m.backup != nil {
@@ -735,7 +737,7 @@ func (m *Messenger) fetchBackup(ctx context.Context, key int64, limit int, gap b
 		c.refreshComplete()
 	}
 	m.applyBackupPage(c, page.Messages)
-	return nil
+	return true, nil
 }
 
 // pageLock is the lock one chat's backup pages are asked under; m.mu isn't

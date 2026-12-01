@@ -14,6 +14,9 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 
 	"github.com/erictran308/tuimeta/helper/internal/fsutil"
+	"github.com/erictran308/tuimeta/helper/internal/hlog"
+	"github.com/erictran308/tuimeta/helper/internal/sealed"
+	"github.com/erictran308/tuimeta/helper/internal/storekey"
 
 	// A SQLite written in Go, so the helper still builds with CGO_ENABLED=0.
 	// It registers the "sqlite" driver; mautrix's dbutil reads any driver
@@ -34,6 +37,11 @@ const MaxStoredPerChat = 3000
 type waStore struct {
 	db        *sql.DB
 	container *sqlstore.Container
+	path      string
+	// mode is how chats' and messages' data is kept, with box sealing it
+	// (storekey.Sealed); see WhatsApp.unlock.
+	mode storekey.Mode
+	box  *sealed.Box
 }
 
 // openStore opens the database at path, made 0600 before SQLite ever opens
@@ -65,7 +73,7 @@ func openStore(ctx context.Context, path string) (*waStore, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &waStore{db: db, container: container}
+	s := &waStore{db: db, container: container, path: path}
 	if err := s.upgrade(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -76,10 +84,11 @@ func openStore(ctx context.Context, path string) (*waStore, error) {
 	return s, nil
 }
 
-// upgrade makes the helper's own tables. Rows hold JSON (chatRow, message),
-// so what's kept can grow without migrations.
+// upgrade makes the helper's own tables, and adds the columns a store made
+// by an older build lacks. Rows hold JSON (chatRow, message), so what's
+// kept can grow without migrations.
 func (s *waStore) upgrade(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `
+	if _, err := s.db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS tuimeta_chat (
 			jid  TEXT PRIMARY KEY,
 			data TEXT NOT NULL
@@ -101,7 +110,136 @@ func (s *waStore) upgrade(ctx context.Context) error {
 			sure   INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (chat, id, sender)
 		);
-	`)
+		CREATE TABLE IF NOT EXISTS tuimeta_claimed (
+			chat       TEXT NOT NULL,
+			id         TEXT NOT NULL,
+			sender     TEXT NOT NULL,
+			claimed_by TEXT NOT NULL,
+			PRIMARY KEY (chat, id, sender, claimed_by)
+		);
+		CREATE TABLE IF NOT EXISTS tuimeta_key (
+			id     INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+			key_id TEXT    NOT NULL,
+			path   TEXT    NOT NULL DEFAULT ''
+		);
+		CREATE TABLE IF NOT EXISTS tuimeta_dropped (
+			id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1)
+		);
+	`); err != nil {
+		return err
+	}
+	// Whether data is sealed with the store's key (WhatsApp.unlock): a
+	// sealed row's data is a BLOB, a plain one's JSON text, as before.
+	for _, table := range []string{"tuimeta_chat", "tuimeta_message"} {
+		var has int
+		if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info(?) WHERE name = 'sealed'`, table).Scan(&has); err != nil {
+			return err
+		}
+		if has > 0 {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// chatAAD is the place a kept chat's data is sealed for: its row, by JID.
+// A chat moved to its person's WhatsApp id once that's known (renameChat)
+// is sealed again for its new place.
+func chatAAD(jid string) []byte { return []byte("tuimeta wa chat\x00" + jid) }
+
+// messageAAD is the place a kept message's data is sealed for: its row, by
+// its chat's JID and its id.
+func messageAAD(chat, id string) []byte {
+	return []byte("tuimeta wa message\x00" + chat + "\x00" + id)
+}
+
+// sealData is what a row's data column gets for data, sealed for aad, and
+// whether it's sealed; ok is false when nothing may be written (no key
+// this run).
+func (s *waStore) sealData(data, aad []byte) (out any, isSealed, ok bool) {
+	switch s.mode {
+	case storekey.Sealed:
+		return s.box.Seal(data, aad), true, true
+	case storekey.NoKey:
+		return nil, false, false
+	}
+	return string(data), false, true
+}
+
+// What reading a row's data came to.
+type rowState int
+
+const (
+	rowRead   rowState = iota
+	rowLocked          // sealed, and there's no key this run: it stays for one that has it
+	rowBroken          // sealed, and doesn't open with the key (moved from another row, or changed): it goes
+)
+
+// openData is a row's data as kept (sealed or not) for aad.
+func (s *waStore) openData(data []byte, isSealed bool, aad []byte) ([]byte, rowState) {
+	if !isSealed {
+		return data, rowRead
+	}
+	if s.mode != storekey.Sealed {
+		return nil, rowLocked
+	}
+	plain, err := s.box.Open(data, aad)
+	if err != nil {
+		return nil, rowBroken
+	}
+	return plain, rowRead
+}
+
+// errLocked is a kept message that can't be read this run: it's sealed,
+// and there's no key.
+var errLocked = errors.New("sealed, and there's no key this run")
+
+// dropRows deletes the rows of table by rowid: ones that don't open.
+func (s *waStore) dropRows(ctx context.Context, table string, rowids []int64) error {
+	for _, rowid := range rowids {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM `+table+` WHERE rowid = ?`, rowid); err != nil {
+			return err
+		}
+	}
+	if table == "tuimeta_message" && len(rowids) > 0 {
+		return markDropped(ctx, s.db)
+	}
+	return nil
+}
+
+// dropUnopened drops what dropRows does, as a reader's afterthought: what
+// was read is answered all the same when it fails, which is logged.
+func (s *waStore) dropUnopened(ctx context.Context, table string, rowids []int64) {
+	if err := s.dropRows(ctx, table, rowids); err != nil {
+		hlog.Warn("whatsapp: can't drop rows that don't open", hlog.Kind(err))
+	}
+}
+
+// execer is a database or a transaction.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// markDropped notes that messages went unread (their key lost, or they
+// didn't open), and what was downloaded of them with them, unknown: the next
+// open deletes the downloads (WhatsApp.openKeyed).
+func markDropped(ctx context.Context, db execer) error {
+	_, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO tuimeta_dropped (id) VALUES (1)`)
+	return err
+}
+
+// dropped reports whether messages went unread since clearDropped.
+func (s *waStore) dropped(ctx context.Context) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM tuimeta_dropped`).Scan(&n)
+	return n > 0, err
+}
+
+func (s *waStore) clearDropped(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_dropped`)
 	return err
 }
 
@@ -110,49 +248,80 @@ func (s *waStore) upgrade(ctx context.Context) error {
 // brings it back. It names the message's sender: only that sender's message
 // with the id is kept out, unless sure, when the id was certainly that
 // sender's (the message was kept here, or your phone deleted it) and so is
-// nobody else's either.
+// nobody else's either. claimedBy is who deleted it, when that wasn't its
+// sender and whether they may couldn't be told then (the group's admins
+// not known yet): a claim, which keeps nothing out by itself, and is
+// settled once its group's admins are known (settleClaims).
 type tombstone struct {
 	id, sender string
 	sure       bool
+	claimedBy  string
 }
 
 // bars reports whether t keeps out a message with id from sender; same
 // compares people.
 func (t tombstone) bars(id, sender string, same func(a, b string) bool) bool {
-	return t.id == id && (t.sure || same(t.sender, sender))
+	return t.claimedBy == "" && t.id == id && (t.sure || same(t.sender, sender))
 }
 
 func (s *waStore) Close() error { return s.db.Close() }
 
-// chats is every kept chat, by JID.
+// chats is every kept chat that can be read, by JID. One sealed is left out
+// when there's no key this run; one that doesn't open with it goes, with
+// what's kept of its messages and deletions, which nothing would show.
 func (s *waStore) chats(ctx context.Context) (map[string]chatRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT jid, data FROM tuimeta_chat`)
+	rows, err := s.db.QueryContext(ctx, `SELECT rowid, jid, data, sealed FROM tuimeta_chat`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := map[string]chatRow{}
+	var broken []string
 	for rows.Next() {
-		var jid, data string
-		if err := rows.Scan(&jid, &data); err != nil {
+		var rowid int64
+		var jid string
+		var data []byte
+		var isSealed bool
+		if err := rows.Scan(&rowid, &jid, &data, &isSealed); err != nil {
 			return nil, err
 		}
+		plain, state := s.openData(data, isSealed, chatAAD(jid))
+		if state == rowBroken {
+			broken = append(broken, jid)
+		}
 		var row chatRow
-		if json.Unmarshal([]byte(data), &row) == nil {
+		if state == rowRead && json.Unmarshal(plain, &row) == nil {
 			out[jid] = row
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for _, jid := range broken {
+		if err := s.deleteChat(ctx, jid); err != nil {
+			hlog.Warn("whatsapp: can't drop a chat that doesn't open", hlog.Kind(err))
+		} else if err := markDropped(ctx, s.db); err != nil {
+			hlog.Warn("whatsapp: can't note messages dropped unread", hlog.Kind(err))
+		}
+	}
+	return out, nil
 }
 
+// putChat keeps a chat's row, sealed when the store seals; with no key this
+// run, nothing (what's kept of it stays as it was).
 func (s *waStore) putChat(ctx context.Context, jid string, row chatRow) error {
 	data, err := json.Marshal(row)
 	if err != nil {
 		return err
 	}
+	value, isSealed, ok := s.sealData(data, chatAAD(jid))
+	if !ok {
+		return nil
+	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO tuimeta_chat (jid, data) VALUES (?, ?)
-		ON CONFLICT (jid) DO UPDATE SET data=excluded.data`, jid, string(data))
+		INSERT INTO tuimeta_chat (jid, data, sealed) VALUES (?, ?, ?)
+		ON CONFLICT (jid) DO UPDATE SET data=excluded.data, sealed=excluded.sealed`, jid, value, isSealed)
 	return err
 }
 
@@ -162,6 +331,7 @@ func (s *waStore) deleteChat(ctx context.Context, jid string) error {
 		for _, q := range []string{
 			`DELETE FROM tuimeta_message WHERE chat=?`,
 			`DELETE FROM tuimeta_deleted WHERE chat=?`,
+			`DELETE FROM tuimeta_claimed WHERE chat=?`,
 			`DELETE FROM tuimeta_chat WHERE jid=?`,
 		} {
 			if _, err := tx.ExecContext(ctx, q, jid); err != nil {
@@ -180,24 +350,83 @@ func (s *waStore) clearChat(ctx context.Context, jid string) error {
 
 // renameChat moves a chat and its messages to another JID (a chat by phone
 // number that turned out to be one by WhatsApp id). Messages already under
-// the new JID win.
+// the new JID win. What's sealed is sealed again for its new place; with no
+// key this run it can't be, and stays where it is for a run that has the
+// key (the chat moves again when its person is next seen by both ids). One
+// that doesn't open goes.
 func (s *waStore) renameChat(ctx context.Context, from, to string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE OR IGNORE tuimeta_message SET chat=? WHERE chat=?`, to, from); err != nil {
+		if err := s.move(ctx, tx, "tuimeta_message", "chat", from, to,
+			`SELECT rowid, id, data, sealed FROM tuimeta_message WHERE chat=? AND id NOT IN (SELECT id FROM tuimeta_message WHERE chat=?)`,
+			messageAAD); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM tuimeta_message WHERE chat=?`, from); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tuimeta_message WHERE chat=? AND id IN (SELECT id FROM tuimeta_message WHERE chat=?)`, from, to); err != nil {
 			return err
 		}
 		if err := moveDeleted(ctx, tx, from, to); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE OR IGNORE tuimeta_chat SET jid=? WHERE jid=?`, to, from); err != nil {
+		if err := s.move(ctx, tx, "tuimeta_chat", "jid", from, to,
+			`SELECT rowid, '', data, sealed FROM tuimeta_chat WHERE jid=? AND NOT EXISTS (SELECT 1 FROM tuimeta_chat WHERE jid=?)`,
+			func(jid, _ string) []byte { return chatAAD(jid) }); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM tuimeta_chat WHERE jid=?`, from)
+		_, err := tx.ExecContext(ctx, `DELETE FROM tuimeta_chat WHERE jid=? AND EXISTS (SELECT 1 FROM tuimeta_chat WHERE jid=?)`, from, to)
 		return err
 	})
+}
+
+// move moves the rows query picks (rowid, id, data, sealed; given from and
+// to) of table from key column's from to to, sealing again for the new
+// place (aad of the chat and the id) what's sealed, or leaving it where it
+// is with no key this run. A sealed row that doesn't open goes.
+func (s *waStore) move(ctx context.Context, tx *sql.Tx, table, column, from, to, query string, aad func(chat, id string) []byte) error {
+	rows, err := tx.QueryContext(ctx, query, from, to)
+	if err != nil {
+		return err
+	}
+	type row struct {
+		rowid    int64
+		id       string
+		data     []byte
+		isSealed bool
+	}
+	var list []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.rowid, &r.id, &r.data, &r.isSealed); err != nil {
+			rows.Close()
+			return err
+		}
+		list = append(list, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range list {
+		switch {
+		case !r.isSealed:
+			_, err = tx.ExecContext(ctx, `UPDATE `+table+` SET `+column+`=? WHERE rowid=?`, to, r.rowid)
+		case s.mode != storekey.Sealed:
+			continue
+		default:
+			plain, oerr := s.box.Open(r.data, aad(from, r.id))
+			if oerr != nil {
+				if _, err = tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE rowid=?`, r.rowid); err == nil && table == "tuimeta_message" {
+					err = markDropped(ctx, tx)
+				}
+				break
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE `+table+` SET `+column+`=?, data=? WHERE rowid=?`, to, s.box.Seal(plain, aad(to, r.id)), r.rowid)
+			clear(plain)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // renameDeleted moves what's kept of a chat's deleted messages to another
@@ -205,7 +434,8 @@ func (s *waStore) renameChat(ctx context.Context, from, to string) error {
 // WhatsApp id.
 func (s *waStore) renameDeleted(ctx context.Context, from, to string) error {
 	var one int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM tuimeta_deleted WHERE chat=? LIMIT 1`, from).Scan(&one)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM tuimeta_deleted WHERE chat=? UNION ALL SELECT 1 FROM tuimeta_claimed WHERE chat=? LIMIT 1`, from, from).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // nothing to move, and no write for it
 	}
@@ -216,77 +446,143 @@ func (s *waStore) renameDeleted(ctx context.Context, from, to string) error {
 }
 
 func moveDeleted(ctx context.Context, tx *sql.Tx, from, to string) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE OR IGNORE tuimeta_deleted SET chat=? WHERE chat=?`, to, from); err != nil {
-		return err
+	for _, table := range []string{"tuimeta_deleted", "tuimeta_claimed"} {
+		if _, err := tx.ExecContext(ctx, `UPDATE OR IGNORE `+table+` SET chat=? WHERE chat=?`, to, from); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE chat=?`, from); err != nil {
+			return err
+		}
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM tuimeta_deleted WHERE chat=?`, from)
-	return err
+	return nil
 }
 
-// messages is a chat's kept messages, oldest first.
+// messages is a chat's kept messages that can be read, oldest first. One
+// sealed is left out when there's no key this run, and goes when it doesn't
+// open with it.
 func (s *waStore) messages(ctx context.Context, chat string) ([]*message, error) {
 	// Within a second (WhatsApp's timestamps have no finer), the order they
 	// were kept in, which is the order they came in.
-	rows, err := s.db.QueryContext(ctx, `SELECT data FROM tuimeta_message WHERE chat=? ORDER BY ts, rowid`, chat)
+	rows, err := s.db.QueryContext(ctx, `SELECT rowid, id, data, sealed FROM tuimeta_message WHERE chat=? ORDER BY ts, rowid`, chat)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []*message
+	var broken []int64
 	for rows.Next() {
-		var data string
-		if err := rows.Scan(&data); err != nil {
+		var rowid int64
+		var id string
+		var data []byte
+		var isSealed bool
+		if err := rows.Scan(&rowid, &id, &data, &isSealed); err != nil {
 			return nil, err
 		}
-		var m message
-		if json.Unmarshal([]byte(data), &m) == nil && m.ID != "" {
-			out = append(out, &m)
+		plain, state := s.openData(data, isSealed, messageAAD(chat, id))
+		if state == rowBroken {
+			broken = append(broken, rowid)
+		}
+		if m := decode(plain, id); state == rowRead && m != nil {
+			out = append(out, m)
 		}
 	}
-	return out, rows.Err()
-}
-
-// newest is each chat's newest kept message, for the chat list's previews.
-func (s *waStore) newest(ctx context.Context) (map[string]*message, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT chat, data FROM (
-			SELECT chat, data, ROW_NUMBER() OVER (PARTITION BY chat ORDER BY ts DESC, rowid DESC) AS n FROM tuimeta_message
-		) WHERE n = 1`)
-	if err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[string]*message{}
-	for rows.Next() {
-		var chat, data string
-		if err := rows.Scan(&chat, &data); err != nil {
-			return nil, err
-		}
-		var m message
-		if json.Unmarshal([]byte(data), &m) == nil && m.ID != "" {
-			out[chat] = &m
-		}
-	}
-	return out, rows.Err()
+	rows.Close()
+	s.dropUnopened(ctx, "tuimeta_message", broken)
+	return out, nil
 }
 
-// message is one kept message of a chat, nil if there's none.
+// newest is each chat's newest kept message that can be read, for the chat
+// list's previews, and the chats whose newest has a tombstone of its id.
+func (s *waStore) newest(ctx context.Context) (map[string]*message, map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT chat, id, data, sealed,
+			EXISTS (SELECT 1 FROM tuimeta_deleted AS d WHERE d.chat = m.chat AND d.id = m.id) FROM (
+			SELECT chat, id, data, sealed, ROW_NUMBER() OVER (PARTITION BY chat ORDER BY ts DESC, rowid DESC) AS n
+			FROM tuimeta_message WHERE `+s.readable()+`
+		) AS m WHERE n = 1`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	out, tombstoned := map[string]*message{}, map[string]bool{}
+	var broken []string
+	for rows.Next() {
+		var chat, id string
+		var data []byte
+		var isSealed, dead bool
+		if err := rows.Scan(&chat, &id, &data, &isSealed, &dead); err != nil {
+			return nil, nil, err
+		}
+		plain, state := s.openData(data, isSealed, messageAAD(chat, id))
+		if state == rowBroken {
+			broken = append(broken, chat)
+		}
+		if m := decode(plain, id); state == rowRead && m != nil {
+			out[chat] = m
+			if dead {
+				tombstoned[chat] = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	rows.Close()
+	// A chat whose newest doesn't open has it dropped, and the newest that
+	// does open in its place.
+	for _, chat := range broken {
+		msgs, err := s.messages(ctx, chat)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(msgs) > 0 {
+			m := msgs[len(msgs)-1]
+			out[chat] = m
+			var dead bool
+			if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tuimeta_deleted WHERE chat=? AND id=?)`, chat, m.ID).Scan(&dead); err != nil {
+				return nil, nil, err
+			}
+			if dead {
+				tombstoned[chat] = true
+			}
+		}
+	}
+	return out, tombstoned, nil
+}
+
+// message is one kept message of a chat, nil if there's none (or it doesn't
+// open with the key, and goes); errLocked if it's sealed and there's no key
+// this run.
 func (s *waStore) message(ctx context.Context, chat, id string) (*message, error) {
-	var data string
-	err := s.db.QueryRowContext(ctx, `SELECT data FROM tuimeta_message WHERE chat=? AND id=?`, chat, id).Scan(&data)
+	var rowid int64
+	var data []byte
+	var isSealed bool
+	err := s.db.QueryRowContext(ctx, `SELECT rowid, data, sealed FROM tuimeta_message WHERE chat=? AND id=?`, chat, id).Scan(&rowid, &data, &isSealed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return decode(data), nil
+	plain, state := s.openData(data, isSealed, messageAAD(chat, id))
+	switch state {
+	case rowLocked:
+		return nil, errLocked
+	case rowBroken:
+		s.dropUnopened(ctx, "tuimeta_message", []int64{rowid})
+		return nil, nil
+	}
+	return decode(plain, id), nil
 }
 
-// decode is a message row's data, nil if it can't be read.
-func decode(data string) *message {
+// decode is a message row's data, nil if it can't be read or isn't the
+// message with id.
+func decode(data []byte, id string) *message {
 	var m message
-	if json.Unmarshal([]byte(data), &m) != nil || m.ID == "" {
+	if json.Unmarshal(data, &m) != nil || m.ID == "" || m.ID != id {
 		return nil
 	}
 	return &m
@@ -294,9 +590,11 @@ func decode(data string) *message {
 
 // putMessages keeps messages of a chat, replacing ones with the same id,
 // then trims the chat to MaxStoredPerChat; it returns what the trim took. A
-// message a tombstone keeps out is never kept, whatever asks.
+// message a tombstone keeps out is never kept, whatever asks. They're
+// sealed when the store seals; with no key this run, nothing is written
+// (what's kept stays as it was).
 func (s *waStore) putMessages(ctx context.Context, chat string, ms ...*message) ([]*message, error) {
-	if len(ms) == 0 {
+	if len(ms) == 0 || s.mode == storekey.NoKey {
 		return nil, nil
 	}
 	var trimmed []*message
@@ -306,37 +604,52 @@ func (s *waStore) putMessages(ctx context.Context, chat string, ms ...*message) 
 			if err != nil {
 				return err
 			}
+			value, isSealed, _ := s.sealData(data, messageAAD(chat, m.ID))
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO tuimeta_message (chat, id, ts, expires, data)
-				SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (
+				INSERT INTO tuimeta_message (chat, id, ts, expires, data, sealed)
+				SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
 					SELECT 1 FROM tuimeta_deleted WHERE chat=? AND id=? AND (sure=1 OR sender=?)
 				)
-				ON CONFLICT (chat, id) DO UPDATE SET ts=excluded.ts, expires=excluded.expires, data=excluded.data`,
-				chat, m.ID, m.MS, m.Expires, string(data), chat, m.ID, m.Sender); err != nil {
+				ON CONFLICT (chat, id) DO UPDATE SET ts=excluded.ts, expires=excluded.expires, data=excluded.data, sealed=excluded.sealed`,
+				chat, m.ID, m.MS, m.Expires, value, isSealed, chat, m.ID, m.Sender); err != nil {
 				return err
 			}
 		}
 		const beyond = `chat=? AND rowid NOT IN (SELECT rowid FROM tuimeta_message WHERE chat=? ORDER BY ts DESC LIMIT ?)`
-		rows, err := tx.QueryContext(ctx, `SELECT data FROM tuimeta_message WHERE `+beyond, chat, chat, MaxStoredPerChat)
+		rows, err := tx.QueryContext(ctx, `SELECT id, data, sealed FROM tuimeta_message WHERE `+beyond, chat, chat, MaxStoredPerChat)
 		if err != nil {
 			return err
 		}
+		n, unread := 0, false
 		for rows.Next() {
-			var data string
-			if err := rows.Scan(&data); err != nil {
+			var id string
+			var data []byte
+			var isSealed bool
+			if err := rows.Scan(&id, &data, &isSealed); err != nil {
 				rows.Close()
 				return err
 			}
-			if m := decode(data); m != nil {
-				trimmed = append(trimmed, m)
+			n++
+			// One that doesn't open goes all the same, its files unknown.
+			if plain, state := s.openData(data, isSealed, messageAAD(chat, id)); state == rowRead {
+				if m := decode(plain, id); m != nil {
+					trimmed = append(trimmed, m)
+				}
+			} else {
+				unread = true
 			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if len(trimmed) == 0 {
+		if n == 0 {
 			return nil
+		}
+		if unread {
+			if err := markDropped(ctx, tx); err != nil {
+				return err
+			}
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM tuimeta_message WHERE `+beyond, chat, chat, MaxStoredPerChat)
 		return err
@@ -375,6 +688,21 @@ func putDeleted(ctx context.Context, tx *sql.Tx, chat string, t tombstone) error
 	if t.sure {
 		sure = 1
 	}
+	if t.claimedBy != "" {
+		// Claims are kept apart, each claimer's, so a forged one never
+		// takes a real admin's place; they bar nothing by themselves
+		// (putMessages), only once their claimer is known to be an admin.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO tuimeta_claimed (chat, id, sender, claimed_by) VALUES (?, ?, ?, ?)`,
+			chat, t.id, t.sender, t.claimedBy); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			DELETE FROM tuimeta_claimed WHERE chat=? AND rowid NOT IN (
+				SELECT rowid FROM tuimeta_claimed WHERE chat=? ORDER BY rowid DESC LIMIT ?
+			)`, chat, chat, MaxDeletedPerChat)
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO tuimeta_deleted (chat, id, sender, sure) VALUES (?, ?, ?, ?)
 		ON CONFLICT (chat, id, sender) DO UPDATE SET sure=MAX(sure, excluded.sure)`,
@@ -388,9 +716,19 @@ func putDeleted(ctx context.Context, tx *sql.Tx, chat string, t tombstone) error
 	return err
 }
 
-// deletedIn is a chat's tombstones.
+// dropClaims forgets a chat's claimed deletions, once they're settled.
+func (s *waStore) dropClaims(ctx context.Context, chat string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_claimed WHERE chat=?`, chat)
+	return err
+}
+
+// deletedIn is a chat's tombstones, and its claims.
 func (s *waStore) deletedIn(ctx context.Context, chat string) ([]tombstone, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, sender, sure FROM tuimeta_deleted WHERE chat=?`, chat)
+	// Tombstones, then claims oldest first.
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, sender, sure, '', 0 FROM tuimeta_deleted WHERE chat=?
+		UNION ALL SELECT id, sender, 0, claimed_by, rowid FROM tuimeta_claimed WHERE chat=?
+		ORDER BY 5`, chat, chat)
 	if err != nil {
 		return nil, err
 	}
@@ -398,7 +736,8 @@ func (s *waStore) deletedIn(ctx context.Context, chat string) ([]tombstone, erro
 	var out []tombstone
 	for rows.Next() {
 		var t tombstone
-		if err := rows.Scan(&t.id, &t.sender, &t.sure); err != nil {
+		var order int64
+		if err := rows.Scan(&t.id, &t.sender, &t.sure, &t.claimedBy, &order); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -412,29 +751,59 @@ type expiry struct {
 	msg      *message // nil if it can't be read
 }
 
-// expired lists messages that disappear by ms.
+// readable is the condition a query's rows meet when only those that can be
+// read are wanted: what's sealed is left alone when there's no key this
+// run, since its files (which go with it) can't be known; a run with the
+// key deletes it.
+func (s *waStore) readable() string {
+	if s.mode == storekey.Sealed {
+		return "1"
+	}
+	return "sealed = 0"
+}
+
+// expired lists messages that disappear by ms and can be read this run (one
+// that doesn't open with the key comes with no message).
 func (s *waStore) expired(ctx context.Context, ms int64) ([]expiry, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT chat, id, data FROM tuimeta_message WHERE expires > 0 AND expires <= ?`, ms)
+	rows, err := s.db.QueryContext(ctx, `SELECT chat, id, data, sealed FROM tuimeta_message WHERE expires > 0 AND expires <= ? AND `+s.readable(), ms)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []expiry
+	unread := false
 	for rows.Next() {
 		var e expiry
-		var data string
-		if err := rows.Scan(&e.chat, &e.id, &data); err != nil {
+		var data []byte
+		var isSealed bool
+		if err := rows.Scan(&e.chat, &e.id, &data, &isSealed); err != nil {
 			return nil, err
 		}
-		e.msg = decode(data)
+		if plain, state := s.openData(data, isSealed, messageAAD(e.chat, e.id)); state == rowRead {
+			e.msg = decode(plain, e.id)
+		} else {
+			unread = true
+		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if unread {
+		// One that doesn't open goes unread, its downloads unknown; not
+		// noting that holds up no other.
+		if err := markDropped(ctx, s.db); err != nil {
+			hlog.Warn("whatsapp: can't note messages dropped unread", hlog.Kind(err))
+		}
+	}
+	return out, nil
 }
 
-// deleteExpired deletes the messages that disappear by ms.
+// deleteExpired deletes the messages that disappear by ms, of those expired
+// lists.
 func (s *waStore) deleteExpired(ctx context.Context, ms int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_message WHERE expires > 0 AND expires <= ?`, ms)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_message WHERE expires > 0 AND expires <= ? AND `+s.readable(), ms)
 	return err
 }
 
@@ -456,27 +825,35 @@ func (s *waStore) checkpoint(ctx context.Context) {
 
 // prune keeps the newest MaxStoredPerChat messages of every chat, once at
 // startup, so what's read back stays bounded whatever an older run kept. It
-// returns what it took.
+// returns what it took. Without the key this run, what's sealed is left
+// alone (it was kept within the bound).
 func (s *waStore) prune(ctx context.Context) ([]*message, error) {
-	const beyond = `rowid IN (
+	beyond := `rowid IN (
 		SELECT rowid FROM (
-			SELECT rowid, ROW_NUMBER() OVER (PARTITION BY chat ORDER BY ts DESC) AS n FROM tuimeta_message
+			SELECT rowid, ROW_NUMBER() OVER (PARTITION BY chat ORDER BY ts DESC) AS n FROM tuimeta_message WHERE ` + s.readable() + `
 		) WHERE n > ?
 	)`
 	var pruned []*message
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT data FROM tuimeta_message WHERE `+beyond, MaxStoredPerChat)
+		rows, err := tx.QueryContext(ctx, `SELECT chat, id, data, sealed FROM tuimeta_message WHERE `+beyond, MaxStoredPerChat)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
-			var data string
-			if err := rows.Scan(&data); err != nil {
+			var chat, id string
+			var data []byte
+			var isSealed bool
+			if err := rows.Scan(&chat, &id, &data, &isSealed); err != nil {
 				rows.Close()
 				return err
 			}
-			if m := decode(data); m != nil {
-				pruned = append(pruned, m)
+			if plain, state := s.openData(data, isSealed, messageAAD(chat, id)); state == rowRead {
+				if m := decode(plain, id); m != nil {
+					pruned = append(pruned, m)
+				}
+			} else if err := markDropped(ctx, tx); err != nil {
+				rows.Close()
+				return err
 			}
 		}
 		rows.Close()

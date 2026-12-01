@@ -3,7 +3,10 @@
 package whatsapp
 
 import (
+	"slices"
+
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
+	"github.com/erictran308/tuimeta/helper/internal/proto"
 )
 
 // A message deleted here (for everyone, on your phone, or its time up)
@@ -13,10 +16,13 @@ import (
 // apart. A deletion of a message this device doesn't have yet leaves one
 // too, for when it comes.
 
-// deletions is what was deleted in one chat, by message id.
+// deletions is what was deleted in one chat, by message id; n counts the
+// tombstones, and claims (see tombstone) are kept apart, oldest first, at
+// most MaxDeletedPerChat of them as the store keeps.
 type deletions struct {
-	byID map[string][]tombstone
-	n    int
+	byID   map[string][]tombstone
+	n      int
+	claims []tombstone
 }
 
 // deletionsIn is what was deleted in the chat with key, read from the store
@@ -44,16 +50,39 @@ func (w *WhatsApp) deletionsIn(key string) *deletions {
 	return d
 }
 
-// add records t, a sender's tombstone made sure if it now is.
+// bars reports whether a tombstone keeps out a message with id from sender;
+// same compares people.
+func (d *deletions) bars(id, sender string, same func(a, b string) bool) bool {
+	for _, t := range d.byID[id] {
+		if t.bars(id, sender, same) {
+			return true
+		}
+	}
+	return false
+}
+
+// add records t: a sender's tombstone made sure if it now is, or one more
+// claimer's claim, the oldest going past the bound.
 func (d *deletions) add(t tombstone) {
 	for i, old := range d.byID[t.id] {
-		if old.sender == t.sender {
+		if old.sender == t.sender && old.claimedBy == t.claimedBy {
 			d.byID[t.id][i].sure = old.sure || t.sure
 			return
 		}
 	}
 	d.byID[t.id] = append(d.byID[t.id], t)
-	d.n++
+	if t.claimedBy == "" {
+		d.n++
+		return
+	}
+	d.claims = append(d.claims, t)
+	if len(d.claims) > MaxDeletedPerChat {
+		old := d.claims[0]
+		d.claims = d.claims[1:]
+		d.byID[old.id] = slices.DeleteFunc(d.byID[old.id], func(x tombstone) bool {
+			return x.sender == old.sender && x.claimedBy == old.claimedBy
+		})
+	}
 }
 
 // wasDeleted reports whether a message with id from sender, in the chat
@@ -63,18 +92,66 @@ func (w *WhatsApp) wasDeleted(key, id, sender string) bool {
 	if d == nil {
 		return true // can't tell now: it comes again
 	}
-	for _, t := range d.byID[id] {
-		if t.bars(id, sender, w.same) {
-			return true
+	return d.bars(id, sender, w.same)
+}
+
+// settleClaims decides group c's claimed deletions, once its admins are
+// known: a claimer who's one of them deleted the message, as a known
+// admin's deletion does (revoke), and anyone else's claim was no deletion.
+// Either way the claim goes, so it's judged once, as near its making as
+// the admins are known, not again by whoever is an admin later. w.mu is
+// held.
+func (w *WhatsApp) settleClaims(c *chat) {
+	if c.kind != proto.Group {
+		return
+	}
+	d := w.deletionsIn(c.key)
+	if d == nil || len(d.claims) == 0 {
+		return
+	}
+	if len(c.Admins) == 0 {
+		// Nothing to judge them by yet: the group's admins are asked for
+		// (once a run), and they're settled as those come (groupDetails).
+		w.askGroup(c, false)
+		return
+	}
+	// Gone from the store first: a claim that stayed there would be judged
+	// again, later, by whoever is an admin then.
+	if w.st != nil {
+		ctx, cancel := dbCtx()
+		err := w.st.dropClaims(ctx, c.key)
+		cancel()
+		if err != nil {
+			w.storeFailed = true
+			hlog.Error("whatsapp: can't settle deletions", hlog.Kind(err))
+			return
 		}
 	}
-	return false
+	var upheld []tombstone
+	for _, t := range d.claims {
+		if w.isAdmin(c, t.claimedBy) {
+			upheld = append(upheld, tombstone{id: t.id, sender: t.sender})
+		}
+		d.byID[t.id] = slices.DeleteFunc(d.byID[t.id], func(x tombstone) bool { return x.claimedBy != "" })
+	}
+	d.claims = nil
+	for _, t := range upheld {
+		w.ensureLoaded(c)
+		if msg := c.msgs[t.id]; msg != nil && msg.Service == nil && w.same(msg.Sender, t.sender) {
+			w.deleted(c, t.id)
+		} else {
+			w.noteDeleted(c.key, t, false)
+		}
+	}
 }
 
 // noteDeleted keeps t, for the chat with key; w.mu is held. stored says
 // the store has it already.
 func (w *WhatsApp) noteDeleted(key string, t tombstone, stored bool) {
 	t.sender = w.resolve(t.sender)
+	if t.claimedBy != "" {
+		t.claimedBy = w.resolve(t.claimedBy)
+	}
 	if !stored && w.st != nil {
 		ctx, cancel := dbCtx()
 		if err := w.st.putDeleted(ctx, key, t); err != nil {

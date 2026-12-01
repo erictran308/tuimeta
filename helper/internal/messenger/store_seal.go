@@ -4,9 +4,7 @@ package messenger
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -17,159 +15,42 @@ import (
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
 	"github.com/erictran308/tuimeta/helper/internal/keychain"
 	"github.com/erictran308/tuimeta/helper/internal/sealed"
+	"github.com/erictran308/tuimeta/helper/internal/storekey"
 )
 
 // How the store keeps what it's given: the encrypted messages' payloads and
 // the backup's keys.
-type storeMode int
+type storeMode = storekey.Mode
 
 const (
-	// storePlain: as given, where there's no system keychain (anything
-	// but macOS so far).
-	storePlain storeMode = iota
-	// storeSealed: encrypted with the key the keychain keeps for the store.
-	storeSealed
-	// storeNoKey: the keychain couldn't be asked for the key (locked, or the
-	// user said no), so nothing is written that would need it, and what's
-	// sealed stays unread, for a run that has the key.
-	storeNoKey
+	storePlain  = storekey.Plain
+	storeSealed = storekey.Sealed
+	storeNoKey  = storekey.NoKey
 )
 
-// keyLabel is what the store's key is called in the Keychain app.
-const keyLabel = "tuimeta: Messenger's encrypted chats"
-
-// keyName is the keychain's name for the store's key: the id the store
-// records, with the place the key was made for (ownKey).
-func keyName(id string) string { return "messenger e2ee " + id }
-
-// newKeyID is a fresh random id for a key.
-func newKeyID() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
-}
+// storeKeys names the store's key in the keychain: the id the store
+// records, with the place the key was made for (storekey's ownKey).
+var storeKeys = storekey.Key{Label: "tuimeta: Messenger's encrypted chats", Prefix: "messenger e2ee ", Log: "messenger"}
 
 // Kinds of what unlocking found, for the user.
 var (
-	// errKeyRefused: the keychain couldn't be asked.
-	errKeyRefused = errors.New("the keychain didn't give the store's key")
-	// errKeyLost: the keychain doesn't have the store's key any more, so
-	// what it sealed was dropped and a new key made.
-	errKeyLost = errors.New("the keychain lost the store's key")
-	// errKeyUnsearched: the keychain the key would be in can't be searched
-	// (HOME points elsewhere, or the default keychain isn't in the search
-	// list), so a key not found there may not be gone at all.
-	errKeyUnsearched = errors.New("the keychain can't be searched for the store's key")
+	errKeyRefused    = storekey.ErrRefused
+	errKeyLost       = storekey.ErrLost
+	errKeyUnsearched = storekey.ErrUnsearched
 )
 
 // unlock gets the store's key from kc, making one the first time, and seals
-// what an older build (or a store from before the keychain) kept as it was.
-// It returns errKeyRefused or errKeyLost for the user to hear about; the
-// store is usable either way, as its mode says.
+// what an older build (or a store from before the keychain) kept as it was
+// (storekey.Key.Unlock). It returns errKeyRefused or errKeyLost for the
+// user to hear about; the store is usable either way, as its mode says.
 func (s *e2eeStore) unlock(ctx context.Context, kc keychain.Keychain) error {
 	s.box, s.mode = nil, storePlain
 	if kc == nil {
 		return nil
 	}
-	id, err := s.keyID(ctx)
-	if err != nil {
-		s.mode = storeNoKey
-		return err
-	}
-	var lost error
-	if id != "" {
-		key, err := kc.Get(ctx, keyName(id))
-		switch {
-		case err == nil:
-			box, berr := sealed.New(key)
-			clear(key)
-			if berr == nil {
-				s.box, s.mode = box, storeSealed
-				if err := s.ownKey(ctx, kc, id); err != nil {
-					return err
-				}
-				return s.sealPlain(ctx)
-			}
-			// Not a key at all: it's no use to anything, so it doesn't stay.
-			hlog.Warn("messenger: the keychain's key for the store isn't one", hlog.Kind(berr))
-			if err := kc.Delete(ctx, keyName(id)); err != nil {
-				hlog.Warn("messenger: can't delete a bad key from the keychain", hlog.Kind(err))
-			}
-		case errors.Is(err, keychain.ErrBadSecret):
-			// Something else wrote the item: it's no key, and goes.
-			hlog.Warn("messenger: the keychain's item for the store isn't a key")
-			if err := kc.Delete(ctx, keyName(id)); err != nil {
-				hlog.Warn("messenger: can't delete a bad key from the keychain", hlog.Kind(err))
-			}
-		case !errors.Is(err, keychain.ErrNotFound):
-			hlog.Warn("messenger: the keychain didn't give the store's key", hlog.Kind(err))
-			s.mode = storeNoKey
-			return errKeyRefused
-		default:
-			// "Not found" means gone only from a keychain that finds what
-			// it keeps: what's sealed is dropped for good after this.
-			if err := kc.Usable(ctx); err != nil {
-				hlog.Warn("messenger: the keychain can't be searched for the store's key", hlog.Kind(err))
-				s.mode = storeNoKey
-				return errKeyUnsearched
-			}
-		}
-		// Deleted from the keychain, this folder came from another
-		// computer, or not a key: what the key sealed can't be read again,
-		// and goes once a new key is kept (a keychain that won't keep one
-		// leaves it all as it is, for another try).
-		lost = errKeyLost
-	} else if err := kc.Usable(ctx); err != nil {
-		// A key kept where it can't be found again would be made anew,
-		// and what it sealed dropped, at every start.
-		hlog.Warn("messenger: the keychain can't be searched for the store's key", hlog.Kind(err))
-		s.mode = storeNoKey
-		return errKeyUnsearched
-	}
-	if id, err = newKeyID(); err != nil {
-		s.mode = storeNoKey
-		return err
-	}
-	key := sealed.NewKey()
-	defer clear(key)
-	if err := kc.Add(ctx, keyName(id), keyLabel, key); err != nil {
-		hlog.Warn("messenger: the keychain didn't keep a key for the store", hlog.Kind(err))
-		if ctx.Err() != nil {
-			// Given up (a logout, a newer login) as the tool ran, which
-			// may have kept it before it was stopped: nothing would name
-			// it.
-			forget(ctx, kc, id)
-		}
-		s.mode = storeNoKey
-		return errKeyRefused
-	}
-	box, err := sealed.New(key)
-	if err == nil {
-		_, err = s.db.ExecContext(ctx, `INSERT INTO tuimeta_e2ee_key (id, key_id, path) VALUES (1, ?, ?)
-			ON CONFLICT (id) DO UPDATE SET key_id = excluded.key_id, path = excluded.path`, id, s.path)
-	}
-	if err != nil {
-		// Nothing would ever name the key the keychain now keeps (deleted
-		// even when the login gave up, which may be why the write failed).
-		forget(ctx, kc, id)
-		s.mode = storeNoKey
-		return err
-	}
-	if lost != nil {
-		// Before what's plain is sealed with the new key: only what the old
-		// one sealed goes.
-		if err := s.dropSealed(ctx); err != nil {
-			s.mode = storeNoKey
-			return err
-		}
-	}
-	s.box, s.mode = box, storeSealed
-	if err := s.sealPlain(ctx); err != nil {
-		return err
-	}
-	return lost
+	var err error
+	s.box, s.mode, err = storeKeys.Unlock(ctx, kc, s)
+	return err
 }
 
 // storeKey is what the keychain gave for the store this run, got before a
@@ -193,7 +74,7 @@ func (s *e2eeStore) adopt(ctx context.Context, k *storeKey) error {
 
 // KeychainWait bounds getting the store's key: a locked keychain asks for
 // the login password in a dialog, which takes a person a while.
-const KeychainWait = 3 * time.Minute
+const KeychainWait = storekey.Wait
 
 // prepareStoreKey gets the encrypted chats' store key from the keychain
 // before a connection is made, and keeps it for the run: a locked keychain
@@ -359,17 +240,7 @@ func (m *Messenger) storeKeyID(st *e2eeStore) string {
 		}
 		defer st.Close()
 	}
-	var id, at string
-	if err := st.db.QueryRowContext(ctx, `SELECT key_id, path FROM tuimeta_e2ee_key WHERE id = 1`).Scan(&id, &at); err != nil {
-		return ""
-	}
-	if at != "" && at != st.path && !samePlace(at, st.path) {
-		// A copy that never got a key of its own (ownKey couldn't make
-		// one): the key is the original's, which still uses it. (The same
-		// folder spelled otherwise, as ownKey has it, is no copy.)
-		return ""
-	}
-	return id
+	return storekey.OwnID(ctx, st)
 }
 
 // dropUnused deletes the store (st, open, or else its file), and its key
@@ -433,85 +304,39 @@ func (s *e2eeStore) used(ctx context.Context) (bool, error) {
 // forget deletes the key of id from kc, for a key nothing names: whatever
 // ended ctx (a logout, which may be why the key isn't named), it goes.
 func forget(ctx context.Context, kc keychain.Keychain, id string) {
-	// As long as the keychain's own dialog may take (a locked one asks for
-	// the password to delete too).
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), KeychainWait)
-	defer cancel()
-	if err := kc.Delete(ctx, keyName(id)); err != nil && !errors.Is(err, keychain.ErrNotFound) {
-		hlog.Warn("messenger: can't delete a key nothing names from the keychain; it stays there", hlog.Kind(err))
-	}
+	storeKeys.Forget(ctx, kc, id)
 }
 
 // keyID is the id of the store's key in the keychain, "" before it has one.
 func (s *e2eeStore) keyID(ctx context.Context) (string, error) {
-	var id string
-	err := s.db.QueryRowContext(ctx, `SELECT key_id FROM tuimeta_e2ee_key WHERE id = 1`).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
+	id, _, err := s.Note(ctx)
 	return id, err
 }
 
-// ownKey makes sure the store's key (s.box, found under id) is its own. One
-// made for a store at another place means this is a copy of the folder
-// (another TM_DATA_DIR, a backup put back elsewhere) or the folder moved:
-// its rows are sealed again with a key of its own, so logging out of one
-// copy never takes the other's key (forgetStoreKey). The old place's key
-// stays in the keychain: a place that isn't there may only be out of reach
-// (a disk not mounted), and its key gone would take what's sealed there.
-func (s *e2eeStore) ownKey(ctx context.Context, kc keychain.Keychain, id string) error {
-	var at string
-	if err := s.db.QueryRowContext(ctx, `SELECT path FROM tuimeta_e2ee_key WHERE id = 1`).Scan(&at); err != nil {
-		return err
+// Path is where the store's file is (storekey.Store).
+func (s *e2eeStore) Path() string { return s.path }
+
+// Note is the store's note of its key: its id and the place it was made
+// for, "" before it has one (storekey.Store).
+func (s *e2eeStore) Note(ctx context.Context) (id, at string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT key_id, path FROM tuimeta_e2ee_key WHERE id = 1`).Scan(&id, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
 	}
-	switch {
-	case at == s.path:
-		return nil
-	case at == "" || samePlace(at, s.path):
-		// Not noted yet, or the same file written another way (a letter's
-		// case on a volume that ignores it, a link on the way): noted as
-		// it's written now.
-		_, err := s.db.ExecContext(ctx, `UPDATE tuimeta_e2ee_key SET path = ? WHERE id = 1`, s.path)
-		return err
-	}
-	newID, err := newKeyID()
-	if err != nil {
-		return err
-	}
-	key := sealed.NewKey()
-	defer clear(key)
-	box, err := sealed.New(key)
-	if err != nil {
-		return err
-	}
-	if err := kc.Add(ctx, keyName(newID), keyLabel, key); err != nil {
-		// The key found goes on serving; this is tried again next time.
-		hlog.Warn("messenger: the keychain didn't keep a key for a copied store", hlog.Kind(err))
-		return nil
-	}
-	if err := s.reseal(ctx, box, newID); err != nil {
-		forget(ctx, kc, newID)
-		return err
-	}
-	s.box = box
-	hlog.Info("messenger: a copied or moved store got a key of its own")
-	return nil
+	return id, at, err
 }
 
-// samePlace reports whether paths a and b are the same file now.
-func samePlace(a, b string) bool {
-	fa, err := os.Stat(a)
-	if err != nil {
-		return false
-	}
-	fb, err := os.Stat(b)
-	return err == nil && os.SameFile(fa, fb)
+// SetNote notes id as the store's key, made for at (storekey.Store).
+func (s *e2eeStore) SetNote(ctx context.Context, id, at string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO tuimeta_e2ee_key (id, key_id, path) VALUES (1, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET key_id = excluded.key_id, path = excluded.path`, id, at)
+	return err
 }
 
-// reseal seals everything s.box sealed with box instead, as the key of
-// id, here, and rewrites the file so nothing sealed with the old key stays
-// in it. A row that doesn't open goes.
-func (s *e2eeStore) reseal(ctx context.Context, box *sealed.Box, id string) error {
+// Reseal seals everything from sealed with to instead, as the key of id,
+// here, and rewrites the file so nothing sealed with the old key stays in
+// it. A row that doesn't open goes (storekey.Store).
+func (s *e2eeStore) Reseal(ctx context.Context, from, to *sealed.Box, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -541,14 +366,14 @@ func (s *e2eeStore) reseal(ctx context.Context, box *sealed.Box, id string) erro
 	}
 	for _, r := range list {
 		aad := messageAAD(r.chat, r.sender, r.id)
-		plain, err := s.box.Open(r.app, aad)
+		plain, err := from.Open(r.app, aad)
 		if err != nil {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_message WHERE rowid = ?`, r.rowid); err != nil {
 				return err
 			}
 			continue
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE tuimeta_e2ee_message SET app = ? WHERE rowid = ?`, box.Seal(plain, aad), r.rowid)
+		_, err = tx.ExecContext(ctx, `UPDATE tuimeta_e2ee_message SET app = ? WHERE rowid = ?`, to.Seal(plain, aad), r.rowid)
 		clear(plain)
 		if err != nil {
 			return err
@@ -561,11 +386,11 @@ func (s *e2eeStore) reseal(ctx context.Context, box *sealed.Box, id string) erro
 	case err != nil:
 		return err
 	default:
-		plain, err := s.box.Open(device, backupAAD)
+		plain, err := from.Open(device, backupAAD)
 		if err != nil {
 			_, err = tx.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_backup`)
 		} else {
-			_, err = tx.ExecContext(ctx, `UPDATE tuimeta_e2ee_backup SET device = ? WHERE id = 1`, box.Seal(plain, backupAAD))
+			_, err = tx.ExecContext(ctx, `UPDATE tuimeta_e2ee_backup SET device = ? WHERE id = 1`, to.Seal(plain, backupAAD))
 			clear(plain)
 		}
 		if err != nil {
@@ -612,9 +437,13 @@ func (s *e2eeStore) payload(m storedMessage) (app []byte, isSealed, ok bool) {
 	return m.App, false, true
 }
 
-// sealPlain seals every payload kept as it was, then rewrites the file, so
-// the plain copies don't stay in its free pages or the write-ahead log.
-func (s *e2eeStore) sealPlain(ctx context.Context) error {
+// sealPlain seals with the store's key every payload kept as it was.
+func (s *e2eeStore) sealPlain(ctx context.Context) error { return s.SealPlain(ctx, s.box) }
+
+// SealPlain seals with box every payload kept as it was, then rewrites the
+// file, so the plain copies don't stay in its free pages or the write-ahead
+// log (storekey.Store).
+func (s *e2eeStore) SealPlain(ctx context.Context, box *sealed.Box) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -645,7 +474,7 @@ func (s *e2eeStore) sealPlain(ctx context.Context) error {
 	}
 	for _, r := range list {
 		if _, err := tx.ExecContext(ctx, `UPDATE tuimeta_e2ee_message SET app = ?, sealed = 1 WHERE rowid = ?`,
-			s.box.Seal(r.app, messageAAD(r.chat, r.sender, r.id)), r.rowid); err != nil {
+			box.Seal(r.app, messageAAD(r.chat, r.sender, r.id)), r.rowid); err != nil {
 			return err
 		}
 	}
@@ -657,7 +486,7 @@ func (s *e2eeStore) sealPlain(ctx context.Context) error {
 		return err
 	default:
 		sealedBackup = true
-		if _, err := tx.ExecContext(ctx, `UPDATE tuimeta_e2ee_backup SET device = ?, sealed = 1 WHERE id = 1`, s.box.Seal(device, backupAAD)); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE tuimeta_e2ee_backup SET device = ?, sealed = 1 WHERE id = 1`, box.Seal(device, backupAAD)); err != nil {
 			return err
 		}
 	}
@@ -671,8 +500,9 @@ func (s *e2eeStore) sealPlain(ctx context.Context) error {
 	return nil
 }
 
-// dropSealed deletes what a key no longer in the keychain sealed.
-func (s *e2eeStore) dropSealed(ctx context.Context) error {
+// DropSealed deletes what a key no longer in the keychain sealed
+// (storekey.Store).
+func (s *e2eeStore) DropSealed(ctx context.Context) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_message WHERE sealed = 1`)
 	if err != nil {
 		return err

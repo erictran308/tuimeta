@@ -10,7 +10,7 @@ import (
 )
 
 // Version is the protocol version the hello line announces.
-const Version = 11
+const Version = 12
 
 // Network is "messenger", "instagram", "whatsapp" or "threads".
 type Network string

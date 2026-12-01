@@ -49,6 +49,9 @@ const HISTORY_PAGE: i32 = 50;
 const MIN_LOADED: usize = 30;
 /// Start loading the next page when the cursor gets this close to the end.
 const LOAD_AHEAD: usize = 10;
+/// A page going back that failed isn't asked for again until this long
+/// after: a key held at the top would ask on every repeat.
+const RETRY_OLDER: Duration = Duration::from_secs(5);
 /// Rows moved by Ctrl-d / Ctrl-u.
 const HALF_PAGE: isize = 10;
 /// How long to wait for the helper to disconnect on quit.
@@ -1503,7 +1506,8 @@ impl App {
                 page,
                 messages,
                 has_more,
-            } => self.on_history(chat_id, page, messages, has_more),
+                backup_more,
+            } => self.on_history(chat_id, page, messages, has_more, backup_more),
             MetaEvent::Replied {
                 chat_id,
                 message_id,
@@ -1783,8 +1787,8 @@ impl App {
         page: Page,
         messages: Option<Vec<crate::meta::Message>>,
         has_more: bool,
+        backup_more: bool,
     ) {
-        let reads_backup = self.reads_backup(chat_id);
         // Ignore pages for a chat that was closed, or a request that was
         // replaced (e.g. by jumping elsewhere), while it was in flight.
         let Some(open) = self
@@ -1800,17 +1804,33 @@ impl App {
             .then(|| self.chats.network(chat_id))
             .flatten();
         let Some(messages) = messages else {
+            // A page going back: an older one, or an empty chat's first
+            // (not a jump to the newest, `G`, in one that has messages).
+            if matches!(page, Page::Older(_))
+                || (matches!(page, Page::Latest) && open.messages.is_empty())
+            {
+                open.older_failed = Some(Instant::now());
+            }
             if let Some(network) = reopened {
                 self.reopen_encrypted_history(network);
             }
             return;
         };
+        // Going back works again, or the stretch it would go back from is
+        // a new one (a jump).
+        if matches!(page, Page::Latest | Page::Older(_))
+            || (matches!(page, Page::Around(_)) && !messages.is_empty())
+        {
+            open.older_failed = None;
+        }
         let got = messages.len();
         open.add_page(page, messages.iter().map(|m| (m.id, m.into())).collect());
         // A page going back that brought nothing older isn't the chat's
-        // start when the helper says there's more (an encrypted chat's
-        // backup, read a page at a time): the next scroll up asks again.
-        if has_more && reads_backup && matches!(page, Page::Latest | Page::Older(_)) {
+        // start while the helper says its encrypted backup, read a page at
+        // a time, has more: the next scroll up asks again. Only then: more
+        // of Facebook's history from before the chat was encrypted, whose
+        // pages may keep failing to come, would be asked for on every key.
+        if has_more && backup_more && matches!(page, Page::Latest | Page::Older(_)) {
             open.all_loaded = false;
         }
         let short = open.messages.len() < MIN_LOADED && got > 0;
@@ -4006,6 +4026,8 @@ impl App {
         {
             return;
         }
+        // What failed may come from the backup now.
+        open.older_failed = None;
         if open.loading.is_some() {
             // Its answer comes first, then this again (on_history).
             open.reopened = true;
@@ -4507,7 +4529,12 @@ impl App {
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        if open.loading.is_some() || open.all_loaded {
+        if open.loading.is_some()
+            || open.all_loaded
+            || open
+                .older_failed
+                .is_some_and(|at| at.elapsed() < RETRY_OLDER)
+        {
             return;
         }
         let page = open.oldest_id().map_or(Page::Latest, Page::Older);
@@ -6349,6 +6376,7 @@ mod tests {
             page: Page::Latest,
             messages: Some(vec![hello]),
             has_more: false,
+            backup_more: false,
         });
         assert!(app.watching(900), "on screen, as any chat");
         app.mark_seen();
@@ -10847,6 +10875,7 @@ mod tests {
             page,
             messages: Some(Vec::new()),
             has_more: true,
+            backup_more: false,
         });
         assert!(
             app.open.as_ref().unwrap().all_loaded,
@@ -10924,6 +10953,7 @@ mod tests {
             page,
             messages: Some(Vec::new()),
             has_more: true,
+            backup_more: false,
         });
         assert!(
             app.open.as_ref().unwrap().all_loaded,
@@ -10949,6 +10979,7 @@ mod tests {
             page,
             messages: Some(Vec::new()),
             has_more: false,
+            backup_more: false,
         });
         assert_eq!(sent_with(&app, "history").len(), 1, "not asked again");
     }
@@ -10972,6 +11003,7 @@ mod tests {
             page,
             messages: Some(Vec::new()),
             has_more: true,
+            backup_more: false,
         });
         assert!(
             app.open.as_ref().unwrap().all_loaded,
@@ -10999,6 +11031,7 @@ mod tests {
             page,
             messages: Some(Vec::new()),
             has_more: true,
+            backup_more: true,
         });
         let asked = sent_with(&app, "history").len();
         press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
@@ -11024,6 +11057,7 @@ mod tests {
             page,
             messages: Some(Vec::new()),
             has_more: false,
+            backup_more: false,
         });
         assert!(!app.open.as_ref().unwrap().all_loaded);
         assert_eq!(
@@ -11054,6 +11088,7 @@ mod tests {
             page,
             messages: Some(Vec::new()),
             has_more: true,
+            backup_more: true,
         });
         assert!(
             !app.open.as_ref().unwrap().all_loaded,
@@ -11066,8 +11101,122 @@ mod tests {
             page,
             messages: Some(Vec::new()),
             has_more: false,
+            backup_more: false,
         });
         assert!(app.open.as_ref().unwrap().all_loaded, "now it's the start");
+    }
+
+    #[test]
+    fn a_restored_chat_whose_backup_is_read_isnt_asked_again_on_every_key() {
+        let mut app = test_app("history-backup-read");
+        let encrypted = 104;
+        backup(&mut app, BackupState::Restored, None);
+        let mut open = OpenChat::new(encrypted);
+        open.upsert(&incoming(&app, 5 << 8, "hi"));
+        app.open = Some(open);
+        app.focus = Focus::Messages;
+        app.load_older_messages();
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        // More is Facebook's, from before the chat was encrypted, and it
+        // didn't come.
+        app.on_meta(MetaEvent::History {
+            chat_id: encrypted,
+            page,
+            messages: Some(Vec::new()),
+            has_more: true,
+            backup_more: false,
+        });
+        assert!(app.open.as_ref().unwrap().all_loaded);
+        let asked = sent_with(&app, "history").len();
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(sent_with(&app, "history").len(), asked, "not asked again");
+    }
+
+    #[test]
+    fn a_page_going_back_that_failed_isnt_asked_for_again_on_every_key() {
+        let mut app = test_app("history-failed");
+        let encrypted = 104;
+        let mut open = OpenChat::new(encrypted);
+        open.upsert(&incoming(&app, 5 << 8, "hi"));
+        app.open = Some(open);
+        app.focus = Focus::Messages;
+        app.load_older_messages();
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        // Facebook's older page didn't come.
+        app.on_meta(MetaEvent::History {
+            chat_id: encrypted,
+            page,
+            messages: None,
+            has_more: false,
+            backup_more: false,
+        });
+        let asked = sent_with(&app, "history").len();
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(sent_with(&app, "history").len(), asked, "not again at once");
+        app.open.as_mut().unwrap().older_failed = Some(Instant::now() - RETRY_OLDER);
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(
+            sent_with(&app, "history").len(),
+            asked + 1,
+            "asked again a while later"
+        );
+    }
+
+    #[test]
+    fn a_jump_elsewhere_ends_the_wait_after_a_page_going_back_failed() {
+        let mut app = test_app("history-failed-around");
+        let chat = 104;
+        let mut open = OpenChat::new(chat);
+        open.upsert(&incoming(&app, 50 << 8, "hi"));
+        open.older_failed = Some(Instant::now());
+        open.loading = Some(Page::Around(5 << 8));
+        app.open = Some(open);
+        app.on_meta(MetaEvent::History {
+            chat_id: chat,
+            page: Page::Around(5 << 8),
+            messages: Some(vec![incoming(&app, 5 << 8, "long ago")]),
+            has_more: true,
+            backup_more: false,
+        });
+        assert!(app.open.as_ref().unwrap().older_failed.is_none());
+    }
+
+    #[test]
+    fn a_jump_to_the_newest_that_failed_doesnt_hold_going_back() {
+        let mut app = test_app("history-failed-latest");
+        let chat = 104;
+        let mut open = OpenChat::new(chat);
+        open.upsert(&incoming(&app, 5 << 8, "hi"));
+        open.loading = Some(Page::Latest);
+        app.open = Some(open);
+        app.on_meta(MetaEvent::History {
+            chat_id: chat,
+            page: Page::Latest,
+            messages: None,
+            has_more: false,
+            backup_more: false,
+        });
+        assert!(app.open.as_ref().unwrap().older_failed.is_none());
+    }
+
+    #[test]
+    fn a_newer_page_doesnt_end_the_wait_after_an_older_one_failed() {
+        let mut app = test_app("history-failed-newer");
+        let chat = 104;
+        let mut open = OpenChat::new(chat);
+        open.upsert(&incoming(&app, 5 << 8, "hi"));
+        open.older_failed = Some(Instant::now());
+        open.loading = Some(Page::Newer(5 << 8));
+        app.open = Some(open);
+        app.on_meta(MetaEvent::History {
+            chat_id: chat,
+            page: Page::Newer(5 << 8),
+            messages: Some(Vec::new()),
+            has_more: false,
+            backup_more: false,
+        });
+        assert!(app.open.as_ref().unwrap().older_failed.is_some());
     }
 
     #[test]
@@ -11087,6 +11236,7 @@ mod tests {
             page,
             messages: Some(older),
             has_more: true,
+            backup_more: true,
         });
         assert_eq!(
             sent_with(&app, "history").len(),

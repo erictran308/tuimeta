@@ -21,10 +21,14 @@ type Query struct {
 }
 
 // Page is a history answer, oldest first. HasMore says more messages lie
-// past the page's far end: older ones, or newer ones for After.
+// past the page's far end: older ones, or newer ones for After. BackupMore
+// says the chat's encrypted backup (Messenger's) still has pages of it to
+// read: only then is a page going back that brought nothing older not the
+// chat's start, whatever HasMore says.
 type Page struct {
-	Messages []proto.Message
-	HasMore  bool
+	Messages   []proto.Message
+	HasMore    bool
+	BackupMore bool
 }
 
 // Log is one chat's known messages, ordered by id. A backend keeps the

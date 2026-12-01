@@ -52,6 +52,7 @@ type fakeBackup struct {
 	threads map[string][]*securehistory.DecryptedMessage
 	pages   []backupCall
 	err     error // what Page answers with, when set
+	errFrom int   // with err: the pages given before it's answered
 	stuck   bool  // a page that doesn't move back
 	epochs  bool  // pages bring new epochs
 	// hold, when set, keeps Enroll waiting until it's closed or its context
@@ -148,7 +149,7 @@ func (f *fakeBackup) Page(ctx context.Context, dev *securehistory.Device, thread
 	}
 	defer f.mu.Unlock()
 	f.pages = append(f.pages, backupCall{thread, before, count})
-	if f.err != nil {
+	if f.err != nil && len(f.pages) > f.errFrom {
 		return nil, f.err
 	}
 	if _, ok := dev.Epochs[f.needEpoch]; f.needEpoch != "" && !ok {
@@ -1229,6 +1230,45 @@ func TestAJumpToAnUnloadedMessageFromBeforeEncryptionAsksFacebook(t *testing.T) 
 	}
 }
 
+// A restored chat whose backup is read, with Facebook's older history from
+// before it was encrypted failing to come: has_more alone would keep the
+// app asking on every key at the top, so only backup_more keeps it going.
+func TestOnlyABackupWithPagesLeftSaysThereIsMoreOfIt(t *testing.T) {
+	h, _, id := converted(t)
+	h.m.mu.Lock()
+	h.m.chats[aliceID].fbHistory = true // Facebook may have older ones
+	h.m.mu.Unlock()
+	h.meta.answer = func(tasks []socket.Task) (*table.LSTable, error) {
+		if _, ok := tasks[0].(*socket.FetchMessagesTask); ok {
+			return nil, errors.New("no answer")
+		}
+		return &table.LSTable{}, nil
+	}
+	ref := backend.ChatRef{ID: id}
+	page, err := h.m.History(context.Background(), ref, history.Query{Limit: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !page.BackupMore {
+		t.Fatalf("the backup has %d more pages but isn't said to", len(h.chat(aliceID).backupSpans))
+	}
+	for range 10 {
+		before := page.Messages[0].ID
+		if page, err = h.m.History(context.Background(), ref, history.Query{Before: &before, Limit: 12}); err != nil {
+			t.Fatal(err)
+		}
+		if !page.BackupMore {
+			break
+		}
+	}
+	if page.BackupMore || !page.HasMore {
+		t.Fatalf("read to its end: backup more %v, more %v", page.BackupMore, page.HasMore)
+	}
+	if h.chat(aliceID).backupMore {
+		t.Error("the backup's spans weren't read to the end")
+	}
+}
+
 func TestALongGapTakesOnePagePerRequest(t *testing.T) {
 	h, f, id := restored(t)
 	h.m.receiveWA(waMsg(jid(aliceID), jid(aliceID), "OLDDEV", -400, waText("before the gap"), nil))
@@ -1245,6 +1285,99 @@ func TestALongGapTakesOnePagePerRequest(t *testing.T) {
 	}
 	if len(f.pages) != 1 {
 		t.Errorf("the newest page waited for %d of the gap's pages", len(f.pages))
+	}
+}
+
+func TestAFacebookPageThatFailsOnceTheBackupIsReadIsAFailure(t *testing.T) {
+	h, f, id := converted(t)
+	f.mu.Lock()
+	f.threads[jid(aliceID).User] = nil // the backup has nothing more
+	f.mu.Unlock()
+	h.m.mu.Lock()
+	c := h.m.chats[aliceID]
+	c.fbHistory = true // and Facebook may have older ones
+	before := c.msgs["mid.$before"].ids[0]
+	h.m.mu.Unlock()
+	h.meta.answer = func(tasks []socket.Task) (*table.LSTable, error) {
+		if _, ok := tasks[0].(*socket.FetchMessagesTask); ok {
+			return nil, errors.New("no answer")
+		}
+		return &table.LSTable{}, nil
+	}
+	page, err := h.m.History(context.Background(), backend.ChatRef{ID: id}, history.Query{Before: &before, Limit: 12})
+	if err == nil {
+		t.Fatalf("an empty page (%d messages, more %v, backup more %v), not the failure: the app would take it for the chat's start",
+			len(page.Messages), page.HasMore, page.BackupMore)
+	}
+	if len(f.pages) != 1 {
+		t.Errorf("%d backup pages asked", len(f.pages))
+	}
+}
+
+func TestABackupReadToItsEndAsARequestRunsOutIsntTheChatsStart(t *testing.T) {
+	h, f, id := converted(t)
+	// Exactly MaxHistoryFetches pages of the backup, all newer than the
+	// message the page is asked before: each brings nothing to show.
+	f.mu.Lock()
+	thread := jid(aliceID).User
+	f.threads[thread] = nil
+	for i := range MaxHistoryFetches * 20 {
+		f.threads[thread] = append(f.threads[thread], backupMsg(t, jid(aliceID), jid(aliceID), fmt.Sprintf("OLD%d", i), -490+i, waText("from the backup")))
+	}
+	f.mu.Unlock()
+	h.m.mu.Lock()
+	c := h.m.chats[aliceID]
+	c.fbHistory = true // Facebook has older ones
+	before := c.msgs["mid.$before"].ids[0]
+	h.m.mu.Unlock()
+	page, err := h.m.History(context.Background(), backend.ChatRef{ID: id}, history.Query{Before: &before, Limit: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.pages) != MaxHistoryFetches {
+		t.Fatalf("%d backup pages read", len(f.pages))
+	}
+	if len(page.Messages) != 0 || !page.HasMore || !page.BackupMore {
+		t.Errorf("%d messages, more %v, backup more %v: the app would take this for the chat's start", len(page.Messages), page.HasMore, page.BackupMore)
+	}
+}
+
+func TestABackupPageNotAskedForIsntSaidToBeRead(t *testing.T) {
+	h, f, id := restored(t)
+	_ = id
+	h.m.mu.Lock()
+	h.m.chats[aliceID].stopBackup() // nothing more of it to read
+	h.m.mu.Unlock()
+	read, err := h.m.fetchBackup(context.Background(), aliceID, 12, false)
+	if read || err != nil || len(f.pages) != 0 {
+		t.Errorf("read %v, %v, %d pages", read, err, len(f.pages))
+	}
+}
+
+func TestABackupPageThatFailsAfterAnotherBroughtNothingIsAFailure(t *testing.T) {
+	h, f, id := restored(t)
+	h.m.receiveWA(waMsg(jid(aliceID), jid(aliceID), "OLDDEV", -400, waText("before the gap"), nil))
+	f.threads[jid(aliceID).User] = nil
+	for i := range 100 {
+		f.threads[jid(aliceID).User] = append(f.threads[jid(aliceID).User], backupMsg(t, jid(aliceID), jid(aliceID), fmt.Sprintf("GAP%d", i), -300+i, waText("in the gap")))
+	}
+	h.m.mu.Lock()
+	h.m.gaps = []backupGap{{from: ms(-400), to: ms(-20)}}
+	h.m.backupGen++
+	oldest, _ := h.m.chats[aliceID].log.Oldest()
+	h.m.mu.Unlock()
+	// The gap's page comes (nothing older than what's asked for), then the
+	// page going back fails.
+	f.mu.Lock()
+	f.err, f.errFrom = errors.New("timed out"), 1
+	f.mu.Unlock()
+	before := oldest.ID
+	page, err := h.m.History(context.Background(), backend.ChatRef{ID: id}, history.Query{Before: &before, Limit: 3})
+	if err == nil {
+		t.Fatalf("an empty page (%d messages, backup more %v), not the failure", len(page.Messages), page.BackupMore)
+	}
+	if len(f.pages) != 2 {
+		t.Errorf("%d pages asked", len(f.pages))
 	}
 }
 

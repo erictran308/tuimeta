@@ -30,6 +30,7 @@ import (
 type downloads struct {
 	mu      sync.Mutex
 	removed []string
+	forgot  int // every download of the network deleted
 }
 
 func (d *downloads) Remove(ref ids.FileRef) {
@@ -38,7 +39,12 @@ func (d *downloads) Remove(ref ids.FileRef) {
 	d.mu.Unlock()
 }
 
-func (d *downloads) Forget(proto.Network) error { return nil }
+func (d *downloads) Forget(proto.Network) error {
+	d.mu.Lock()
+	d.forgot++
+	d.mu.Unlock()
+	return nil
+}
 
 func TestNothingASenderNamesCanBecomeAChatYouPostTo(t *testing.T) {
 	h := newHarness(t)

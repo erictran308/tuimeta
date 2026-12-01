@@ -942,6 +942,9 @@ pub struct OpenChat {
     /// page says of the chat's start is stale, so older messages are asked
     /// for again once it lands.
     pub reopened: bool,
+    /// When the last page going back failed: none is asked for again until
+    /// a while later, so a key held at the top doesn't ask on every repeat.
+    pub older_failed: Option<tokio::time::Instant>,
     /// The loaded messages reach the newest one, so new arrivals join them.
     pub at_newest: bool,
     /// Set with `r`; the next message sent answers this one.
@@ -969,6 +972,7 @@ impl OpenChat {
             loading: None,
             all_loaded: false,
             reopened: false,
+            older_failed: None,
             at_newest: true,
             reply: None,
             editing: None,

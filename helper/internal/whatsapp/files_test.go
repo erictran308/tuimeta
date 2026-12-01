@@ -247,7 +247,7 @@ func TestADeviceThePhoneUnlinkedGoesOnLosingWhatDisappears(t *testing.T) {
 	w.d.Downloads = dl
 	w.dial = func(int, *wastore.Device) error { t.Error("it tried to connect"); return nil }
 	w.Start(context.Background())
-	w.keeping.Wait()
+	w.openingsDone()
 	w.mu.Lock()
 	st := w.st
 	w.now = func() time.Time { return base.Add(2 * time.Hour) }

@@ -28,6 +28,7 @@ const (
 // linked, and, once the encrypted backup is open to it, what the backup has
 // before that.
 func (m *Messenger) History(ctx context.Context, ref backend.ChatRef, q history.Query) (history.Page, error) {
+	readBackup := false // a page of the backup was read for this request
 	for fetches := 0; ; fetches++ {
 		m.mu.Lock()
 		c, err := m.chatOf(ref.ID)
@@ -46,11 +47,22 @@ func (m *Messenger) History(ctx context.Context, ref backend.ChatRef, q history.
 		key, thread := c.key, c.threadKey()
 		m.mu.Unlock()
 		if (!need && !fromBackup) || fetches >= MaxHistoryFetches {
-			return m.gave(ref.ID, page), nil
+			page = m.gave(ref.ID, page)
+			if need && len(page.Messages) == 0 && readBackup {
+				// The backup ran out as this request did, with nothing to
+				// give yet: what's older is Facebook's, and asked for next
+				// time, so this isn't the chat's start.
+				page.BackupMore = true
+			}
+			return page, nil
 		}
 		fetch := func() error { return m.fetchOlder(ctx, key, thread, oldest) }
 		if fromBackup {
-			fetch = func() error { return m.fetchBackup(ctx, key, q.Limit, gap) }
+			fetch = func() error {
+				read, err := m.fetchBackup(ctx, key, q.Limit, gap)
+				readBackup = readBackup || read
+				return err
+			}
 		}
 		if err := fetch(); err != nil {
 			if fromBackup {
@@ -72,7 +84,11 @@ func (m *Messenger) History(ctx context.Context, ref backend.ChatRef, q history.
 				}
 				m.mu.Unlock()
 			}
-			if fetches == 0 && len(page.Messages) == 0 {
+			// Nothing to give is the failure, so it's said: an empty page
+			// would have the app ask again at once while the backup has
+			// more, or take the chat's start for found when it hasn't (its
+			// RETRY_OLDER waits only after a failure).
+			if len(page.Messages) == 0 {
 				return history.Page{}, err
 			}
 			hlog.Info("messenger: older messages didn't come", hlog.Kind(err))
@@ -81,14 +97,23 @@ func (m *Messenger) History(ctx context.Context, ref backend.ChatRef, q history.
 	}
 }
 
-// gave notes page as given to the app for chat id, and returns it.
+// gave notes page as given to the app for chat id, and returns it, saying
+// whether the chat's backup still has pages to read. Only that keeps the
+// app asking at a page that brought nothing older: HasMore can also be
+// Facebook's history from before the chat was encrypted, and while its
+// pages keep failing to come, every key at the top would ask again. A gap's
+// pages count too, though they bring nothing older: each request reads one
+// (needsBackup), so the asking ends with the gap, and a page that fails
+// isn't asked for again at once (the app's RETRY_OLDER).
 func (m *Messenger) gave(id int64, page history.Page) history.Page {
-	if len(page.Messages) == 0 {
-		return page
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if c, err := m.chatOf(id); err == nil {
+	c, err := m.chatOf(id)
+	if err != nil {
+		return page
+	}
+	page.BackupMore = c.backupMore && len(c.backupSpans) > 0 && m.backupOpen() && !c.kindUnknown()
+	if len(page.Messages) > 0 {
 		if first := page.Messages[0].ID; c.given == 0 || first < c.given {
 			c.given = first
 		}

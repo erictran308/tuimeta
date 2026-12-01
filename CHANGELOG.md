@@ -2,6 +2,16 @@
 
 Older versions' changes are in the git log.
 
+## Unreleased
+
+### Added
+
+- **WhatsApp's kept chats and messages are encrypted on disk on macOS**, as Messenger's encrypted messages are since 0.8.0, with a key of their own in your login keychain ("tuimeta: WhatsApp chats"): their texts, replies, reactions, group names and members, and what decrypts their attachments. Copies of the data folder, and its backups, no longer show them. What an older tuimeta kept is encrypted at the first start, which may ask for your login password if the keychain is locked. If the key is deleted, the chats it encrypted are gone, with what was downloaded of them, and WhatsApp has no copy to send again. If the keychain can't be asked, they aren't shown, and WhatsApp isn't connected that run: new messages wait on WhatsApp's servers until tuimeta has the key, rather than come to a tuimeta that couldn't keep them. Linking WhatsApp is refused then too, since the chats the phone sends as it links would be lost. Linking anew or logging out deletes the key with the chats. Message ids and times, who deleted what, and WhatsApp's own device keys and contact names stay as before. Linux and Windows keep them as before, for now. This is the helper's: rebuild it.
+
+### Fixed
+
+- **Holding `k` at the top of a restored encrypted Messenger chat no longer asks Facebook again on every key** once the backup has nothing more for it. An empty page going back kept the chat open whenever the helper said there was more, and that "more" could be Facebook's history from before the chat was encrypted, whose pages, when they kept failing to come, were asked for again on every key. Now the helper says when the backup itself has more (`history`'s `backup_more`), and only that keeps the chat open. In any chat, a page of older messages that fails to come is asked for again only 5 seconds later, not on every key. tuimeta and its helper speak protocol 12 now: install the two together.
+
 ## 0.8.0 (2026-12-01)
 
 > [!NOTE]

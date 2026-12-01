@@ -609,10 +609,55 @@ database file; when the store opens, the message keys whatsmeow kept for
 messages that aren't kept here, and any temporary download a stop cut short,
 are deleted. The folder isn't kept out of backups: Time Machine and the like
 copy `wa.db` (and Messenger's `e2ee.db`) as they copy everything else.
-Someone with a copy of `wa.db` can read those messages and, until the device
-is unlinked, act as it. `logout` unlinks the device (as "Log out" in the
-phone's Linked devices does; the phone and other linked devices stay logged
-in) and wipes `whatsapp/`; if WhatsApp can't be reached, it says to remove
+
+On macOS, what's kept of the chats and messages (each chat's row: group
+names, members, read state; each message's: its text, replies, reactions,
+and what downloads and decrypts its attachments) is encrypted in `wa.db` as
+Messenger's encrypted messages are in `e2ee.db` (`internal/storekey`): with
+AES-256-GCM, each bound to its row (a message to its chat and id; a chat
+moved to its person's WhatsApp id is sealed again for its new place),
+under a key of its own in the login keychain, named "tuimeta: WhatsApp
+chats" (service `tuimeta`). It's got when the store opens (at start, or
+when linking), outside the store's own deadline, as a locked keychain asks
+for the login password; deleted from the keychain at `logout`, when
+linking anew (unless the keychain has just refused a key for the new store:
+it isn't asked again, and the old key opens nothing any more) and when a
+link that didn't finish wipes the folder; and made again of its own by a
+copy of the folder. What an older build kept in the clear is encrypted at
+the first start, and the file rewritten (`VACUUM`). A key gone from the
+keychain
+(deleted, or the folder copied to another computer) takes the chats it
+encrypted with it, and WhatsApp has no copy to send again: only the phone's
+history, as at linking. What was downloaded of messages dropped unread
+(their key gone, or a row that doesn't open) goes at the next start, all of
+WhatsApp's downloads, as nothing says which were theirs.
+A keychain that can't be asked (or a store whose key can't be set up) leaves
+them unread, and WhatsApp isn't connected that run: messages that came would
+be acknowledged without being kept, and WhatsApp keeps no copy to send
+again (not acknowledged, whatsmeow would hold them decrypted in its own
+table, in the clear, until a run took them). Not connected, they wait on
+WhatsApp's servers, as for a device that's off, until a run has the key.
+Linking is refused then too, as the chats the phone sends as it links
+couldn't be kept. What's sealed stays as it is, even a disappearing message
+whose time is up: it goes, with its files, at the next start that has the
+key. A logout or a new link waits for a store still being opened (at start,
+say, in the keychain's dialog, which it ends) before it wipes the folder.
+A deletion of a message that isn't read in (yet) leaves its tombstone, which
+takes the message when it's read; a deletion of someone else's message in a
+group whose admins aren't known yet is kept as a claim (`tuimeta_claimed`,
+each claimer's apart), which keeps nothing out by itself and is settled once,
+when the group's admins are known: upheld if its claimer is one of them
+then, dropped if not (the group's admins are asked for when they aren't
+known); so is someone else's deletion of a message that is
+here. A link whose wipe of what was kept fails goes no further, and a kept
+store goes on being swept. Chats' JIDs, messages' ids and times,
+tombstones and whatsmeow's own store (keys, contacts' names, id pairs) stay
+as they are. On Linux and Windows nothing is encrypted yet. Someone with a
+copy of `wa.db` (and, on macOS, the key) can read those messages and,
+until the device is unlinked, act as it. `logout` unlinks the device (as
+"Log out" in the phone's Linked devices does; the phone and other linked
+devices stay logged in) and wipes `whatsapp/`; if WhatsApp can't be reached,
+it says to remove
 the device on the phone. A device the phone unlinked (or WhatsApp dropped
 after weeks unused) can't reconnect: the account turns `error` until it's
 linked again, which starts afresh; until then, or a logout, its store stays

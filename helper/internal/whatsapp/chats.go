@@ -389,7 +389,7 @@ func (w *WhatsApp) loadKept(ctx context.Context) {
 		hlog.Error("whatsapp: can't read kept chats", hlog.Kind(err))
 		return
 	}
-	newest, err := w.st.newest(ctx)
+	newest, tombstoned, err := w.st.newest(ctx)
 	if err != nil {
 		hlog.Error("whatsapp: can't read kept messages", hlog.Kind(err))
 	}
@@ -405,6 +405,19 @@ func (w *WhatsApp) loadKept(ctx context.Context) {
 		c.last = newest[key]
 		w.chats[key] = c
 		w.byID[c.id] = c
+	}
+	// A chat whose newest message a tombstone keeps out (it was deleted
+	// while it couldn't be read) is read in now, which takes it out, so the
+	// list doesn't show it. Only then: a tombstone of its id may be someone
+	// else's, which keeps nothing out, and the chat isn't read for it.
+	for key := range tombstoned {
+		c := w.chats[key]
+		if c == nil || c.last == nil {
+			continue
+		}
+		if d := w.deletionsIn(key); d != nil && d.bars(c.last.ID, w.resolve(c.last.Sender), w.same) {
+			w.ensureLoaded(c)
+		}
 	}
 	hlog.Info("whatsapp: chats read back", hlog.Int("count", int64(len(rows))))
 }
@@ -440,13 +453,64 @@ func (w *WhatsApp) ensureLoaded(c *chat) {
 		return
 	}
 	now := w.now().UnixMilli()
+	// A deletion that came while its message couldn't be read (sealed, in
+	// a run without the store's key) left only its tombstone: the message
+	// goes now, with its files.
+	d := w.deletionsIn(c.key)
+	var barred []*message
 	for _, m := range msgs {
 		if m.Expires > 0 && m.Expires <= now {
 			continue // the sweep deletes it
 		}
+		if d != nil && d.bars(m.ID, w.resolve(m.Sender), w.same) {
+			barred = append(barred, m)
+			continue
+		}
 		w.keep(c, m)
 	}
+	if len(barred) > 0 {
+		w.dropBarred(c, barred)
+	}
 	c.log.SetComplete(c.Complete && len(msgs) < MaxStoredPerChat)
+	// Claims left from a run that never learned the group's admins.
+	w.settleClaims(c)
+}
+
+// dropBarred deletes c's messages a tombstone keeps out (deleted while they
+// couldn't be read) as deleted does: from the store, with their files, from
+// tuimeta if it was shown them (as the chat's newest, say), and from the
+// unread count; w.mu is held.
+func (w *WhatsApp) dropBarred(c *chat, barred []*message) {
+	ctx, cancel := dbCtx()
+	for _, m := range barred {
+		if err := w.st.deleteMessage(ctx, c.key, m.ID, nil); err != nil {
+			w.storeFailed = true
+			hlog.Error("whatsapp: can't delete a message", hlog.Kind(err))
+		}
+	}
+	cancel()
+	w.scrub = true
+	w.forgetFiles(barred...)
+	var shown []int64
+	unread := false
+	for _, m := range barred {
+		known, _ := w.d.Messages.Known(c.id, m.ID)
+		shown = append(shown, known...)
+		if !w.isSelf(m.Sender) && m.Service == nil && m.MS > c.ReadUpTo && c.Unread > 0 {
+			c.Unread--
+			unread = true
+		}
+	}
+	if len(shown) > 0 {
+		c.log.Remove(shown...)
+		w.d.Events.MessageDeleted(c.id, shown)
+	}
+	if unread {
+		w.saveChat(c)
+	}
+	if (len(shown) > 0 || unread) && w.sent[c.id] {
+		w.touch(c)
+	}
 }
 
 // notReadIn is c's kept messages that ensureLoaded left out (their time is

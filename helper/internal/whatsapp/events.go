@@ -341,16 +341,36 @@ func (w *WhatsApp) apply(key string, group bool, sender string, ch change) {
 func (w *WhatsApp) revoke(c *chat, key string, group bool, sender string, ch change, msg *message) bool {
 	if msg == nil {
 		// Only the sender's own message with that id is kept from coming,
-		// or the one an admin names.
-		owner := sender
-		if group && ch.owner != "" && c != nil && w.isAdmin(c, sender) {
-			owner = ch.owner
+		// or the one an admin names. Whether someone else is an admin
+		// can't be told while the group's admins aren't known (nor read,
+		// in a run without the store's key): their deletion is kept as a
+		// claim, which counts once they're known to be one.
+		gone := tombstone{id: ch.target, sender: sender}
+		if group && ch.owner != "" && !w.same(ch.owner, sender) {
+			switch {
+			case c != nil && w.isAdmin(c, sender):
+				gone.sender = ch.owner
+			case c == nil || len(c.Admins) == 0:
+				gone.sender, gone.claimedBy = ch.owner, sender
+				if c != nil {
+					w.askGroup(c, false)
+				}
+			}
 		}
-		w.noteDeleted(key, tombstone{id: ch.target, sender: owner}, false)
+		w.noteDeleted(key, gone, false)
 		return false
 	}
 	// An event (a timer set, someone added) isn't anyone's to delete.
-	if msg.Service != nil || (!w.same(msg.Sender, sender) && !(group && w.isAdmin(c, sender))) {
+	if msg.Service != nil {
+		return false
+	}
+	if !w.same(msg.Sender, sender) && !(group && w.isAdmin(c, sender)) {
+		if group && len(c.Admins) == 0 {
+			// Whether they're an admin can't be told yet: their claim
+			// is kept, and settled once the group's admins are known.
+			w.noteDeleted(c.key, tombstone{id: msg.ID, sender: msg.Sender, claimedBy: sender}, false)
+			w.askGroup(c, false)
+		}
 		return false
 	}
 	if c.msgs[msg.ID] == msg {
@@ -758,6 +778,7 @@ func (w *WhatsApp) syncedState(c *chat, conv *waHistorySync.Conversation) {
 					c.Admins = append(c.Admins, key)
 				}
 			}
+			w.settleClaims(c)
 		}
 	}
 	c.Archived = conv.GetArchived()
@@ -941,6 +962,7 @@ func (w *WhatsApp) groupDetails(c *chat, info *waTypes.GroupInfo) {
 			admin = p.IsAdmin || p.IsSuperAdmin
 		}
 	}
+	w.settleClaims(c)
 	c.ReadOnly = info.IsAnnounce && !admin
 	// The timer as WhatsApp says it is now, off included: the phone's sync
 	// of how it was when this device was linked, coming after, doesn't undo

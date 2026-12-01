@@ -425,7 +425,7 @@ func (s *Server) history(c *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"messages": messages, "has_more": more}, nil
+	return map[string]any{"messages": messages, "has_more": more, "backup_more": page.BackupMore}, nil
 }
 
 type messageParams struct {

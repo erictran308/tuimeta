@@ -5,6 +5,7 @@ package whatsapp
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
+	"github.com/erictran308/tuimeta/helper/internal/storekey"
 )
 
 // PairCodeLife is how long a pairing code works: WhatsApp closes the
@@ -116,6 +118,7 @@ func (w *WhatsApp) Link(ctx context.Context, phone string, attempt uint64) error
 	w.stop()
 	w.life, w.stop = context.WithCancel(w.base)
 	w.teardownLocked()
+	w.wipes++
 	old := w.st
 	w.st = nil
 	w.reset()
@@ -132,13 +135,46 @@ func (w *WhatsApp) Link(ctx context.Context, phone string, attempt uint64) error
 		cancel()
 	}()
 
-	if old != nil {
-		_ = old.Close()
-	}
-	w.keeping.Wait() // an unlinked device's store being opened is closed first
-	if err := w.d.Session.Wipe(); err != nil {
+	oldKey := w.closeStore(old)
+	if err := w.wipe(); err != nil {
+		// What's left would be linked into: the old store, its key (which
+		// would then go) and another account's chats. A kept device's
+		// store goes on being swept, as before (its sweep may have given
+		// way to this link before it was open); a store the wipe did take
+		// leaves its key naming nothing, and it goes.
 		hlog.Error("whatsapp: can't wipe session", hlog.Kind(err))
+		if path, perr := w.d.Session.Path(storeFile); perr == nil {
+			if _, serr := os.Lstat(path); errors.Is(serr, os.ErrNotExist) {
+				hlog.Go("whatsapp forget key", func() { storeKeys.Forget(context.Background(), w.d.Keychain, oldKey) })
+			}
+		}
+		var s savedSession
+		if ok, lerr := w.d.Session.LoadJSON(sessionFile, &s); ok && lerr == nil && s.Device == "" && s.Version > 0 {
+			w.mu.Lock()
+			if w.gen == gen && !w.closed && w.st == nil {
+				life, wipes := w.life, w.wipes
+				w.opening++
+				hlog.Go("whatsapp sweep kept", func() {
+					defer w.openEnded()
+					w.sweepKept(life, gen, wipes)
+				})
+			}
+			w.mu.Unlock()
+		}
+		return proto.Err(proto.Internal, "tuimeta couldn't delete what it kept for WhatsApp before linking anew; its log has the details.")
 	}
+	// The wiped store's key goes aside, as the keychain may ask for its
+	// password to delete it, which nothing should wait for: not the link's
+	// answer, nor a logout. Not when the keychain has just said no (the new
+	// store got no key): asking again would only bring the dialog back, and
+	// the key left behind opens nothing any more.
+	forgetOld := sync.OnceFunc(func() { storeKeys.Forget(context.Background(), w.d.Keychain, oldKey) })
+	keepOld := false
+	defer func() {
+		if !keepOld {
+			hlog.Go("whatsapp forget key", forgetOld)
+		}
+	}()
 	// Nothing of an earlier account stays: its ids and its downloads go as
 	// a logout's do.
 	for _, id := range w.d.IDs.ChatsOf(net) {
@@ -153,10 +189,60 @@ func (w *WhatsApp) Link(ctx context.Context, phone string, attempt uint64) error
 	if w.d.Events.State(net) != proto.LoggedOut {
 		w.d.Events.Account(net, proto.LoggedOut, 0, "", "")
 	}
-	st, err := w.open(lctx)
+	// The store being opened is counted until it's the account's or
+	// closed, so a logout's wipe meanwhile waits for it (and a link after
+	// that one makes its store after this one has let go).
+	w.mu.Lock()
+	if w.gen != gen || w.closed {
+		w.mu.Unlock()
+		return errCancelled
+	}
+	w.opening++
+	wipes := w.wipes
+	w.mu.Unlock()
+	opened := sync.OnceFunc(w.openEnded)
+	defer opened()
+	st, trouble, err := w.openKeyed(lctx, wipes)
+	switch {
+	case err == nil && st.mode == storekey.Sealed:
+		// At once, so a quit during the link doesn't leave it.
+		hlog.Go("whatsapp forget key", forgetOld)
+	case err == nil && st.mode == storekey.NoKey && (errors.Is(trouble, storekey.ErrRefused) || errors.Is(trouble, storekey.ErrUnsearched)):
+		keepOld = true
+	}
+	if errors.Is(err, errGivenUp) {
+		return errCancelled
+	}
 	if err != nil {
 		hlog.Error("whatsapp: can't open the store", hlog.Kind(err))
 		return proto.Err(proto.Internal, "tuimeta can't make its WhatsApp store; its log has the details.")
+	}
+	// discard lets go of the new store; while the link is still the
+	// account's (current), the store and its key go too, as nothing else
+	// would delete them (a logout or a newer link, which do, made it not).
+	discard := func(current bool) {
+		keyID := ""
+		if current {
+			keyID = w.storeKeyID(st)
+		}
+		_ = st.Close()
+		if current {
+			if werr := w.wipe(); werr != nil {
+				hlog.Error("whatsapp: can't wipe session", hlog.Kind(werr))
+			}
+			storeKeys.Forget(context.Background(), w.d.Keychain, keyID)
+		}
+	}
+	stillCurrent := func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.gen == gen
+	}
+	if st.mode == storekey.NoKey {
+		// The phone sends the account's chats only once, as it links:
+		// with nothing kept, they'd be gone for good.
+		discard(stillCurrent())
+		return noKeyToLink(trouble)
 	}
 	dev := st.container.NewDevice()
 	cli := whatsmeow.NewClient(dev, waLog.Noop)
@@ -164,19 +250,21 @@ func (w *WhatsApp) Link(ctx context.Context, phone string, attempt uint64) error
 	cli.PrePairCallback = func(waTypes.JID, string, string) bool { return try.pair() }
 	codes, err := cli.GetQRChannel(lctx)
 	if err != nil {
-		_ = st.Close()
+		discard(stillCurrent())
 		return proto.Err(proto.Internal, "Linking couldn't start; try again.")
 	}
 	cli.AddEventHandlerWithSuccessStatus(func(evt any) bool { return w.onEvent(gen, evt) })
 	w.mu.Lock()
 	if w.gen != gen || w.closed {
+		current := w.gen == gen
 		w.mu.Unlock()
-		_ = st.Close()
+		discard(current)
 		return errCancelled
 	}
 	w.st, w.cli = st, newConn(cli)
 	w.watch(st)
 	w.mu.Unlock()
+	opened()
 
 	fail := func(err error) error {
 		if dev.ID != nil {
@@ -190,19 +278,20 @@ func (w *WhatsApp) Link(ctx context.Context, phone string, attempt uint64) error
 				w.d.Events.Error(net, "The link didn't finish; remove the new device in the phone's Linked devices.")
 			}
 		}
+		// The wipe is counted as a store being opened is, so a newer link
+		// (or a logout) waits for it rather than have its new store wiped.
 		w.mu.Lock()
 		current := w.gen == gen
 		if current {
 			w.teardownLocked()
 			w.st = nil
+			w.opening++
 		}
 		w.mu.Unlock()
 		cli.Disconnect()
-		_ = st.Close()
+		discard(current)
 		if current {
-			if werr := w.d.Session.Wipe(); werr != nil {
-				hlog.Error("whatsapp: can't wipe session", hlog.Kind(werr))
-			}
+			w.openEnded()
 		}
 		return err
 	}
@@ -367,4 +456,17 @@ func pairError(err error) error {
 		return proto.Err(proto.NetworkError, "WhatsApp says too many codes were asked for; wait a while and try again.")
 	}
 	return proto.Err(proto.NetworkError, "WhatsApp didn't give a code for that number; check it's the account's, then try again.")
+}
+
+// noKeyToLink is what to say when the store's key couldn't be had for a
+// link (trouble says why): the chats the phone sends as it links wouldn't
+// be kept.
+func noKeyToLink(trouble error) error {
+	switch {
+	case errors.Is(trouble, storekey.ErrRefused):
+		return proto.Err(proto.Internal, "The macOS Keychain didn't give tuimeta a key for the WhatsApp chats it keeps, so the chats your phone sends as it links would be lost: unlock your login keychain, then link again.")
+	case errors.Is(trouble, storekey.ErrUnsearched):
+		return proto.Err(proto.Internal, "tuimeta can't look in your macOS Keychain (your default keychain is missing or isn't searched), so the chats your phone sends as it links would be lost: check Keychain Access, then link again.")
+	}
+	return proto.Err(proto.Internal, "tuimeta couldn't set up its store of WhatsApp chats, so the chats your phone sends as it links would be lost: try linking again.")
 }

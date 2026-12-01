@@ -242,8 +242,8 @@ func TestTheFirstLineIsHello(t *testing.T) {
 	if first.Seq != 0 || first.Event != "hello" {
 		t.Fatalf("first line = %s", first.Raw)
 	}
-	// Version 11: Messenger's encrypted backup, restore_history.
-	if v := wiretest.Field[int](t, first, "version"); v != 11 || proto.Version != 11 {
+	// Version 12: history's backup_more.
+	if v := wiretest.Field[int](t, first, "version"); v != 12 || proto.Version != 12 {
 		t.Errorf("version = %d", v)
 	}
 	nets := wiretest.Field[[]string](t, first, "networks")

@@ -94,6 +94,27 @@ func TestAPageOfTheLongestMessagesStillFitsOnALine(t *testing.T) {
 	}
 }
 
+func TestAPageSaysWhetherTheBackupHasMore(t *testing.T) {
+	for _, more := range []bool{true, false} {
+		h := startWith(t, func(h *harness) {
+			h.stub.pages = func(history.Query) history.Page {
+				return history.Page{Messages: []proto.Message{}, HasMore: true, BackupMore: more}
+			}
+		})
+		l := h.c.Call("history", map[string]any{"chat_id": h.stub.chatID, "limit": 50})
+		if l.Error != nil {
+			t.Fatalf("got an error: %s", l.Error.Message)
+		}
+		page := wiretest.Decode[struct {
+			HasMore    bool  `json:"has_more"`
+			BackupMore *bool `json:"backup_more"`
+		}](t, l.Result)
+		if page.BackupMore == nil || *page.BackupMore != more || !page.HasMore {
+			t.Errorf("backup %v: answered %s", more, l.Raw)
+		}
+	}
+}
+
 func TestAPageThatFitsIsSentWholeAndOneByteOverIsCut(t *testing.T) {
 	msgs := longPage(10)
 	total := 0

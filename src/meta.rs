@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 use crate::config;
 
 /// The protocol version this build speaks; the helper says its own first.
-const PROTOCOL_VERSION: u32 = 11;
+const PROTOCOL_VERSION: u32 = 12;
 /// How long the helper may take to say hello before it counts as broken.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest line read from the helper, twice what it writes at most. A
@@ -595,6 +595,10 @@ pub enum MetaEvent {
         messages: Option<Vec<Message>>,
         /// The helper says there's more past the page's far end.
         has_more: bool,
+        /// The chat's encrypted backup still has pages of it to read: only
+        /// then is a page going back that brought nothing older not the
+        /// chat's start.
+        backup_more: bool,
     },
     /// The message `message_id` replies to; `None` if it couldn't be had.
     Replied {
@@ -992,9 +996,12 @@ impl Meta {
         }
         let tx = self.inner.tx.clone();
         self.then("history", params, move |answer| {
-            let has_more = answer
-                .as_ref()
-                .is_ok_and(|result| result["has_more"].as_bool().unwrap_or(false));
+            let flag = |name: &str| {
+                answer
+                    .as_ref()
+                    .is_ok_and(|result| result[name].as_bool().unwrap_or(false))
+            };
+            let (has_more, backup_more) = (flag("has_more"), flag("backup_more"));
             let messages = match answer {
                 // One message that doesn't read (a number out of range,
                 // say) costs that message, not the page around it.
@@ -1017,6 +1024,7 @@ impl Meta {
                 page,
                 messages,
                 has_more,
+                backup_more,
             })
         });
     }
@@ -2276,17 +2284,19 @@ mod tests {
 
     #[test]
     fn only_a_helper_speaking_this_protocol_is_used() {
-        check_hello(br#"{"event":"hello","version":11,"helper":"0.1.0"}"#).unwrap();
-        let newer = check_hello(br#"{"event":"hello","version":12}"#).unwrap_err();
+        check_hello(br#"{"event":"hello","version":12,"helper":"0.1.0"}"#).unwrap();
+        let newer = check_hello(br#"{"event":"hello","version":13}"#).unwrap_err();
         assert!(newer.to_string().contains("same release"), "{newer}");
         // Version 3 read `send_files` by path alone, so a file swapped after
         // the composer checked it would go out; version 4 has no feed,
         // version 5 no Threads, version 6 doesn't open posts by their links,
         // version 7 can't call off a load nobody waits for, version 8
-        // never tells Threads what was in view, so its pages thin out, and
-        // version 9 only names a Threads reply's photos and videos, and
-        // version 10 never offers Messenger's encrypted backup.
-        for older in [3, 4, 5, 6, 7, 8, 9, 10] {
+        // never tells Threads what was in view, so its pages thin out,
+        // version 9 only names a Threads reply's photos and videos,
+        // version 10 never offers Messenger's encrypted backup, and version
+        // 11 doesn't say when the backup has more, so a restored chat would
+        // end at the backup's first empty page.
+        for older in [3, 4, 5, 6, 7, 8, 9, 10, 11] {
             let line = format!(r#"{{"event":"hello","version":{older}}}"#);
             let older = check_hello(line.as_bytes()).unwrap_err();
             assert!(older.to_string().contains("same release"), "{older}");
