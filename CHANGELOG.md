@@ -2,7 +2,7 @@
 
 Older versions' changes are in the git log.
 
-## Unreleased
+## 0.9.0 (2026-12-01)
 
 ### Added
 
