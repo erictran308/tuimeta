@@ -2,7 +2,7 @@
 
 Older versions' changes are in the git log.
 
-## Unreleased
+## 0.8.0 (2026-12-01)
 
 > [!NOTE]
 > **What tuimeta tells Meta, new in this release.** Each time tuimeta connects to Messenger, once its encrypted chats are up, it asks whether your account has a PIN backup, as facebook.com does to offer the PIN. Only when you type your PIN in `:restore` does it go to Meta (in an exchange that doesn't send the PIN itself, as facebook.com's), tuimeta is added to your backup's devices, and the backup is read as you scroll up. Nothing is ever uploaded to the backup.
