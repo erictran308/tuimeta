@@ -5,11 +5,14 @@ package messenger
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	waTypes "go.mau.fi/whatsmeow/types"
 
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
@@ -284,11 +287,13 @@ func (m *Messenger) thread(t threadInfo) *chat {
 	switch tt := t.(type) {
 	case *table.LSDeleteThenInsertThread:
 		activity, read = tt.LastActivityTimestampMs, tt.LastReadWatermarkTimestampMs
-		cantReply = tt.DisableComposerInput || (tt.CannotReplyReason != nil && tt.CannotReplyReason != int64(0) && tt.CannotReplyReason != float64(0))
+		cantReply = tt.DisableComposerInput || reasonGiven(tt.CannotReplyReason)
 		receiptsOff = flagOn(tt.ReadReceiptsDisabledV2)
 	case *table.LSUpdateOrInsertThread:
 		activity, read = tt.LastActivityTimestampMs, tt.LastReadWatermarkTimestampMs
-		cantReply = tt.DisableComposerInput || tt.CannotReplyReason != 0
+		// Loosely typed since mautrix-meta v26.11: compared with 0, a row
+		// that leaves it out (nil) would say the chat can't be answered.
+		cantReply = tt.DisableComposerInput || reasonGiven(tt.CannotReplyReason)
 		receiptsOff = tt.IsReadReceiptsDisabled || tt.ReadReceiptsDisabledV2 != 0
 	}
 	c.cantReply = cantReply
@@ -307,21 +312,49 @@ func (m *Messenger) thread(t threadInfo) *chat {
 	return c
 }
 
+// reasonGiven reports whether a loosely typed "why it can't be answered"
+// gives one: nothing (nil) and zeros don't, and any other value does, a
+// type not listed here included, so a chat Messenger closed never shows a
+// composer whatever messagix decodes the reason as.
+func reasonGiven(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case string:
+		return x != "" && x != "0" && x != "false"
+	case json.Number:
+		return x != "" && x != "0"
+	}
+	if n, ok := number(v); ok {
+		return !n
+	}
+	return true
+}
+
+// number reports whether v is a number of any kind (ok), and whether it's
+// zero (zero).
+func number(v any) (zero, ok bool) {
+	switch rv := reflect.ValueOf(v); rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		return rv.IsZero(), true
+	}
+	return false, false
+}
+
 // flagOn reports whether a loosely typed table flag is set.
 func flagOn(v any) bool {
 	switch x := v.(type) {
 	case bool:
 		return x
-	case int64:
-		return x != 0
-	case int:
-		return x != 0
-	case float64:
-		return x != 0
 	case string:
 		return x != "" && x != "0" && x != "false"
 	}
-	return false
+	zero, ok := number(v)
+	return ok && !zero
 }
 
 // setType records what kind of thread c is; m.mu is held.
@@ -333,17 +366,31 @@ func (m *Messenger) setType(c *chat, t table.ThreadType) {
 		// The Facebook side of an encrypted chat; it stays encrypted.
 		return
 	}
+	if c.kindUnknown() && !t.IsWhatsApp() {
+		// Facebook's own row for an encrypted chat nothing had said the
+		// kind of: that kind, encrypted.
+		if t.IsOneToOne() {
+			t = table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+		} else {
+			t = table.ENCRYPTED_OVER_WA_GROUP
+		}
+	}
 	c.ttype = t
 	if t.IsOneToOne() {
 		c.kind = proto.DM
 		c.other = c.key
+		if c.server == waTypes.GroupServer {
+			// Taken for a group before: what goes to the chat (messages,
+			// receipts, typing) goes to the person again.
+			c.server = ""
+		}
 	} else {
 		c.kind = proto.Group
 	}
 	if t.IsWhatsApp() {
 		c.encrypted = true
 		if t == table.ENCRYPTED_OVER_WA_GROUP {
-			c.server = "g.us"
+			c.server = waTypes.GroupServer
 		}
 	}
 	c.refreshComplete()
@@ -371,8 +418,10 @@ func (m *Messenger) mapHybrid(fbKey, waKey int64, t table.ThreadType) *chat {
 	if fbKey == 0 || waKey == 0 {
 		return m.chatByKey(max(fbKey, waKey))
 	}
+	fbType := table.UNKNOWN_THREAD_TYPE
 	if fbKey != waKey {
 		if old := m.chats[fbKey]; old != nil {
+			fbType = old.ttype
 			// Messages and details under the old key move over.
 			nc := m.chatByKey(waKey)
 			if nc.name == "" {
@@ -397,22 +446,55 @@ func (m *Messenger) mapHybrid(fbKey, waKey int64, t table.ThreadType) *chat {
 		c.fbKey = fbKey
 	}
 	if t == table.UNKNOWN_THREAD_TYPE {
-		t = table.ENCRYPTED_OVER_WA_ONE_TO_ONE
-		if fbKey != waKey {
-			t = table.ENCRYPTED_OVER_WA_GROUP
-		}
+		t = m.hybridType(c, fbKey, waKey, fbType)
+	}
+	c.encrypted = true
+	if t == table.UNKNOWN_THREAD_TYPE {
+		return c // left out until something says its kind (kindUnknown)
 	}
 	m.setType(c, t)
-	c.encrypted = true
 	c.known = true
 	return c
 }
 
+// hybridType is what kind of encrypted chat c is, when the row mapping
+// Facebook thread fbKey to it doesn't say; m.mu is held. A key of its own
+// on Facebook's side used to mean a group, but since November 2026
+// Messenger maps one-to-one chats that way too: one taken for a group
+// showed its person's first name (a surname, in Vietnamese) and no picture,
+// and its messages went to a group address. So what's known stands: the
+// chat's own kind, else its Facebook thread's, else a person's chat when its
+// key is someone Messenger has named (a group's never is). Failing those,
+// it's unknown, and the chat waits for something that says (kindUnknown):
+// Messenger sends a typed row with the mapping for a chat it lists.
+func (m *Messenger) hybridType(c *chat, fbKey, waKey int64, fbType table.ThreadType) table.ThreadType {
+	switch {
+	case c.ttype.IsWhatsApp():
+		return c.ttype
+	case c.ttype != table.UNKNOWN_THREAD_TYPE:
+		fbType = c.ttype
+	}
+	switch {
+	case fbType != table.UNKNOWN_THREAD_TYPE && fbType.IsOneToOne():
+		return table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+	case fbType != table.UNKNOWN_THREAD_TYPE:
+		return table.ENCRYPTED_OVER_WA_GROUP
+	case fbKey == waKey:
+		return table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+	}
+	// Named, not just known: a row for an id may name nobody.
+	if p := m.people[waKey]; p != nil && p.known && p.name != "" {
+		return table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+	}
+	return table.UNKNOWN_THREAD_TYPE
+}
+
 // refreshComplete records whether c's history is all there: a chat's
 // Facebook history can be paged until Messenger says it ends; an encrypted
-// chat's messages are only what arrived here, unless it still has Facebook
-// history from before it was encrypted.
-func (c *chat) refreshComplete() { c.log.SetComplete(!c.olderFB()) }
+// chat's messages are only what arrived here, unless the encrypted backup
+// has older ones or it still has Facebook history from before it was
+// encrypted.
+func (c *chat) refreshComplete() { c.log.SetComplete(!c.olderFB() && !c.backupMore) }
 
 // olderFB reports whether c's history may go back further on Messenger.
 func (c *chat) olderFB() bool {

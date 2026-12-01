@@ -157,33 +157,82 @@ func (wr *writer) close(wait time.Duration) {
 
 // readLines calls handle with each line of r (without its line ending),
 // skipping blank ones, and tooLong for each line over max, until r ends.
+//
+// A request's words (a message, a PIN) don't stay behind once read: each
+// piece read is cleared as it's added to its line, and the line once it's
+// handled (handle keeps no part of it: decoding copies). Its own buffer is
+// never shifted (bufio's is, leaving a copy of what it moved), and one
+// outgrown is cleared.
 func readLines(r io.Reader, max int, handle func([]byte), tooLong func()) error {
-	br := bufio.NewReaderSize(r, 64<<10)
-	var buf []byte
+	buf := make([]byte, 64<<10)
+	defer clear(buf)
+	var line []byte
 	skipping := false
-	for {
-		chunk, err := br.ReadSlice('\n')
+	add := func(part []byte, complete bool) {
 		if !skipping {
-			if len(buf)+len(bytes.TrimRight(chunk, "\r\n")) > max {
+			if len(line)+len(bytes.TrimRight(part, "\r\n")) > max {
 				skipping = true
-				buf = nil
+				clear(line)
+				line = nil
 			} else {
-				buf = append(buf, chunk...)
+				if need := len(line) + len(part); need > cap(line) {
+					size := 2 * cap(line)
+					if size < need {
+						size = need
+					}
+					grown := make([]byte, len(line), size)
+					copy(grown, line)
+					clear(line)
+					line = grown
+				}
+				line = append(line, part...)
 			}
 		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
+		clear(part)
+		if !complete {
+			return
 		}
 		if skipping {
 			tooLong()
 			skipping = false
-		} else if line := bytes.TrimSpace(buf); len(line) > 0 {
-			handle(line)
+		} else if l := bytes.TrimSpace(line); len(l) > 0 {
+			handle(l)
 		}
-		buf = nil
-		if errors.Is(err, io.EOF) {
-			return nil
-		} else if err != nil {
+		clear(line)
+		line = nil
+	}
+	// What's read and not yet added to a line is buf[start:end].
+	start, end := 0, 0
+	lines := func() {
+		for {
+			i := bytes.IndexByte(buf[start:end], '\n')
+			if i < 0 {
+				return
+			}
+			add(buf[start:start+i+1], true)
+			start += i + 1
+		}
+	}
+	for {
+		lines()
+		if start == end {
+			start, end = 0, 0
+		} else if end == len(buf) {
+			// No line's end in what fills the buffer: it's part of one.
+			add(buf[start:end], false)
+			start, end = 0, 0
+		}
+		n, err := r.Read(buf[end:])
+		end += n
+		if err != nil {
+			lines()
+			// The last line, without its end.
+			if start < end || len(line) > 0 || skipping {
+				add(buf[start:end], true)
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
 			return err
 		}
 	}

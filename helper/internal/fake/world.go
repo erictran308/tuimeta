@@ -63,6 +63,8 @@ type netMsg struct {
 	reactions     []reaction
 	editableUntil int64
 	ids           []int64
+	// history: read from the encrypted backup (backup.go).
+	history bool
 }
 
 type world struct {
@@ -87,6 +89,10 @@ type world struct {
 	comments    map[int64][]proto.Comment // by post id
 	replies     map[int64][]proto.Comment // by comment id
 	commentAt   map[[2]int64]int          // by post id and comment id (0)
+	// Messenger's encrypted backup (backup.go): open, and how many wrong
+	// PINs it was given.
+	backupOpen  bool
+	backupTries int
 }
 
 // fakeFile is a fake download: drawn or made up the first time it's asked.
@@ -421,6 +427,7 @@ func (f *Fake) parts(c *chat, m *netMsg) []proto.Message {
 		Service:     m.service,
 		LinkPreview: m.preview,
 		Unsupported: m.unsupported,
+		History:     m.history,
 	}
 	if m.editableUntil > 0 {
 		base.EditableUntil = m.editableUntil

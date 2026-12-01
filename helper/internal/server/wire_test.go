@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,56 @@ func written(t *testing.T, out *bytes.Buffer) []string {
 		lines = append(lines, sc.Text())
 	}
 	return lines
+}
+
+// pieces reads its chunks one per Read (as much as fits), and once
+// they're all read, with check, makes sure nothing of them is left in the
+// buffer read into.
+type pieces struct {
+	t      *testing.T
+	chunks []string
+	check  bool
+	full   []byte
+}
+
+func (p *pieces) Read(b []byte) (int, error) {
+	if p.full == nil {
+		p.full = b[:cap(b)]
+	}
+	if len(p.chunks) == 0 {
+		if i := bytes.IndexFunc(p.full, func(r rune) bool { return r != 0 }); p.check && i >= 0 {
+			p.t.Errorf("left in the buffer: %q", bytes.Trim(p.full, "\x00"))
+		}
+		return 0, io.EOF
+	}
+	n := copy(b, p.chunks[0])
+	if p.chunks[0] = p.chunks[0][n:]; p.chunks[0] == "" {
+		p.chunks = p.chunks[1:]
+	}
+	return n, nil
+}
+
+func TestARequestReadLeavesNothingOfItBehind(t *testing.T) {
+	// The PIN's line starts in the read that ends the line before it.
+	r := &pieces{t: t, check: true, chunks: []string{"{\"typing\":1}\n{\"pin\":\"12", "3456\"}\n"}}
+	var got []string
+	if err := readLines(r, 1<<20, func(l []byte) { got = append(got, string(l)) }, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[1] != `{"pin":"123456"}` {
+		t.Errorf("lines %q", got)
+	}
+	// A line longer than the buffer, read in pieces, and the last one
+	// without its end.
+	long := strings.Repeat("x", 100<<10)
+	r = &pieces{t: t, chunks: []string{long[:70<<10], long[70<<10:] + "\nlast"}}
+	got = nil
+	if err := readLines(r, 1<<20, func(l []byte) { got = append(got, string(l)) }, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != long || got[1] != "last" {
+		t.Errorf("%d lines", len(got))
+	}
 }
 
 func TestNoLineWrittenIsLongerThanTuimetaReads(t *testing.T) {

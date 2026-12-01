@@ -25,6 +25,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	gproto "google.golang.org/protobuf/proto"
 
+	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
@@ -42,8 +43,9 @@ func (m *Messenger) openStore(gen int) {
 		return
 	}
 	device := ""
+	var sessUser int64
 	if m.sess != nil {
-		device = m.sess.WADevice
+		device, sessUser = m.sess.WADevice, m.sess.UserID
 	}
 	self := m.self
 	m.mu.Unlock()
@@ -60,25 +62,81 @@ func (m *Messenger) openStore(gen int) {
 		hlog.Error("messenger: can't open the encrypted chats' store", hlog.Kind(err))
 		return
 	}
-	owner, _ := waTypes.ParseJID(device)
-	if device == "" || int64(owner.UserInt()) != self {
-		// Another account's (or no) device: nothing of it is shown here.
+	m.unlockStore(ctx, st)
+	// Another account's messages (or nobody's): nothing of them is shown
+	// here. The store is recorded as this account's only once they're gone,
+	// so one that couldn't be cleared is tried again next time, and nothing
+	// of it, the backup's keys included, is read meanwhile.
+	// Nothing naming an account at all (an older build's store, its device
+	// gone, session.json lost): the messages are taken for this login's,
+	// as an unreadable session.json doesn't make them nobody's.
+	owner, err := keptFor(ctx, st, device, sessUser)
+	ours := err == nil && (owner == self || owner == 0)
+	// A connection given up meanwhile (a logout, or another login, which
+	// may be of the account whose store this is) neither clears it nor
+	// says anything.
+	current := func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.gen == gen
+	}
+	if !ours && !current() {
+		st.Close()
+		return
+	}
+	if err != nil {
+		hlog.Error("messenger: can't read whose encrypted messages are kept", hlog.Kind(err))
+	} else if !ours {
 		if err := st.clear(ctx); err != nil {
 			hlog.Error("messenger: can't clear the encrypted chats' store", hlog.Kind(err))
+		} else {
+			ours = true
 		}
 	}
-	// Trim anything an older build kept past the per-chat cap before it's
-	// read back, so the reload stays bounded too.
-	if err := st.prune(ctx); err != nil {
-		hlog.Error("messenger: can't prune the encrypted chats' store", hlog.Kind(err))
+	if !ours {
+		// Whose the store is can't be told, or another account's messages
+		// couldn't be cleared out of it: it isn't used at all, so nothing
+		// of it is shown and nothing of this account's (its messages, read
+		// points, a device registered) goes in with it. The encrypted
+		// chats stay unconnected (connectE2EE needs a store) until the
+		// next start or login tries again.
+		st.Close()
+		if current() {
+			m.d.Events.Error(net, "Messenger's encrypted chats couldn't use the messages tuimeta keeps for them this time, so they aren't connected: restart tuimeta to try again.")
+		}
+		return
 	}
-	kept, err := st.all(ctx)
-	if err != nil {
-		hlog.Error("messenger: can't read the encrypted chats' store", hlog.Kind(err))
+	var backup *securehistory.Device
+	var kept []storedMessage
+	var gaps []backupGap
+	if ours {
+		if err := st.setOwner(ctx, self); err != nil {
+			hlog.Error("messenger: can't record whose encrypted messages are kept", hlog.Kind(err))
+		}
+		if gaps, err = st.gaps(ctx); err != nil {
+			hlog.Error("messenger: can't read where the encrypted messages stop", hlog.Kind(err))
+		}
+		if backup, err = st.backupDevice(ctx); err != nil {
+			hlog.Error("messenger: can't read the backup's keys", hlog.Kind(err))
+		}
+		// Trim anything an older build kept past the per-chat cap before
+		// it's read back, so the reload stays bounded too.
+		if err := st.prune(ctx); err != nil {
+			hlog.Error("messenger: can't prune the encrypted chats' store", hlog.Kind(err))
+		}
+		if kept, err = st.all(ctx); err != nil {
+			hlog.Error("messenger: can't read the encrypted chats' store", hlog.Kind(err))
+		}
 	}
-	reads, err := st.reads(ctx)
-	if err != nil {
-		hlog.Error("messenger: can't read how far encrypted chats were read", hlog.Kind(err))
+	var reads map[string]int64
+	var gones map[string][]string
+	if ours {
+		if reads, err = st.reads(ctx); err != nil {
+			hlog.Error("messenger: can't read how far encrypted chats were read", hlog.Kind(err))
+		}
+		if gones, err = st.gones(ctx); err != nil {
+			hlog.Error("messenger: can't read which encrypted messages went", hlog.Kind(err))
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -87,6 +145,20 @@ func (m *Messenger) openStore(gen int) {
 		return
 	}
 	m.store = st
+	m.gaps = gaps
+	switch {
+	case backup != nil && backup.ID != "":
+		m.backup = backup
+		m.backupGen++
+	case m.backup != nil:
+		// Added to the backup as this login connected, before its store was
+		// open (RestoreHistory): kept now.
+		m.keepBackup(m.backup)
+	case m.enrolled != nil && m.enrolled.self == self:
+		// Added before this login's account was known: it's this one's.
+		m.keepBackup(m.enrolled.dev)
+	}
+	m.enrolled = nil
 	m.replaying = true
 	m.dirty = map[int64]bool{}
 	defer func() {
@@ -120,12 +192,47 @@ func (m *Messenger) openStore(gen int) {
 		// Receipts went out for what was read before this run.
 		c.receipted = max(c.receipted, c.readUpTo)
 	}
+	// What went while here stays gone, whatever the backup has.
+	for user, ids := range gones {
+		key, err := strconv.ParseInt(user, 10, 64)
+		if err != nil {
+			continue
+		}
+		c := m.lookupChat(key)
+		if c == nil {
+			c = m.chatByKey(key) // not shown: nothing in it but what went
+		}
+		for _, id := range ids {
+			c.markGone(id)
+		}
+	}
 	// Disappearing messages whose time ran out while tuimeta wasn't
 	// running go before anything is shown, their downloads too.
 	m.expire()
 	m.flushDirty()
 	m.watch(st)
 	hlog.Info("messenger: encrypted messages read back", hlog.Int("count", int64(len(kept))))
+}
+
+// keptFor is the account whose messages st keeps: the one recorded, or, in a
+// store an older build made, the account of the device the session names,
+// else of the session itself. It isn't the device that decides: when Facebook
+// logs the device out (a checkpoint does), the next login registers a new
+// one, and what the old one received is still this account's to read.
+func keptFor(ctx context.Context, st *e2eeStore, device string, sessUser int64) (int64, error) {
+	owner, err := st.owner(ctx)
+	if err != nil || owner != 0 {
+		return owner, err
+	}
+	if jid, err := waTypes.ParseJID(device); device != "" && err == nil {
+		return int64(jid.UserInt()), nil
+	}
+	// No session to say (session.json lost or unreadable): the device the
+	// messages came to, as the store itself has it.
+	if account, err := st.deviceAccount(ctx); err != nil || account != 0 {
+		return account, err
+	}
+	return sessUser, nil
 }
 
 // SweepEvery is how often disappearing messages whose time is up are looked
@@ -186,7 +293,19 @@ func (m *Messenger) expire() {
 		}
 	}
 	for _, g := range list {
-		m.forgetFiles(g.c.msgs[g.netID])
+		msg := g.c.msgs[g.netID]
+		if msg == nil {
+			continue
+		}
+		m.forgetFiles(msg)
+		if msg.wa != nil && msg.seenTimer != 0 && msg.sender != m.self {
+			// Its time was counted from when it was seen here: the
+			// backup's copy would start it again (startTimer), so that it
+			// went is kept, as an unsend's is. One counted from its
+			// sending stays out by its own time.
+			m.takenBack(g.c, g.netID)
+			continue
+		}
 		m.deleted(g.c, g.netID)
 	}
 	if m.store != nil {
@@ -265,13 +384,15 @@ func (c *chat) setTimer(s *waMsgApplication.MessageApplication_EphemeralSetting,
 
 // startTimer starts the time of a message that disappears once seen, if it
 // has been: yours at once, someone else's once the chat is read past it;
-// m.mu is held.
+// m.mu is held. One read from the backup was seen elsewhere, when isn't
+// known: its time counts from its sending, the soonest it could have been
+// seen, so it may go early but never shows past its time.
 func (m *Messenger) startTimer(c *chat, msg *message) {
 	if msg.seenTimer == 0 || msg.expires != 0 {
 		return
 	}
 	switch {
-	case msg.sender == m.self:
+	case msg.sender == m.self, msg.fromBackup:
 		msg.expires = msg.ms + msg.seenTimer*1000
 	case msg.ms <= c.readUpTo:
 		msg.expires = m.now().UnixMilli() + msg.seenTimer*1000
@@ -582,6 +703,8 @@ func (m *Messenger) connectE2EE(gen int) {
 			return // logged out (or replaced) as it registered
 		}
 		hlog.Info("messenger: registered an encrypted-chat device")
+		m.noteGap(ctx, st)
+		m.dropBackupDevice(gen)
 	}
 	wa, err := cli.PrepareE2EEClient()
 	if err != nil {
@@ -660,6 +783,7 @@ func (m *Messenger) onE2EE(gen int, evt any) (ok bool) {
 		m.mu.Lock()
 		m.e2eeOK = true
 		m.mu.Unlock()
+		hlog.Go("messenger backup", func() { m.checkBackup(gen) })
 	case *events.Disconnected:
 		hlog.Info("messenger: encrypted chats disconnected; reconnecting")
 		m.mu.Lock()
@@ -723,6 +847,11 @@ func (m *Messenger) forgetDevice(gen int) {
 func (m *Messenger) receiveWA(evt *events.FBMessage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.receiveWALocked(evt)
+}
+
+// receiveWALocked is receiveWA with m.mu held.
+func (m *Messenger) receiveWALocked(evt *events.FBMessage) {
 	r := m.applyWA(evt)
 	st := m.store
 	if st == nil {
@@ -740,6 +869,22 @@ func (m *Messenger) receiveWA(evt *events.FBMessage) {
 	if err != nil {
 		hlog.Error("messenger: can't keep an encrypted message", hlog.Kind(err))
 	}
+}
+
+// waChange is the message evt changes, when it's a change of one rather
+// than a message: an unsend (revoke), an edit or a reaction.
+func waChange(evt *events.FBMessage) (key *waCommon.MessageKey, revoke, ok bool) {
+	consumer, _ := evt.Message.(*waConsumerApplication.ConsumerApplication)
+	if rv := consumer.GetPayload().GetApplicationData().GetRevoke(); rv != nil {
+		return rv.GetKey(), true, true
+	}
+	switch ct := consumer.GetPayload().GetContent().GetContent().(type) {
+	case *waConsumerApplication.ConsumerApplication_Content_EditMessage:
+		return ct.EditMessage.GetKey(), false, true
+	case *waConsumerApplication.ConsumerApplication_Content_ReactionMessage:
+		return ct.ReactionMessage.GetKey(), false, true
+	}
+	return nil, false, false
 }
 
 // ownChange is how a message sent from here is kept: as a message (going
@@ -772,11 +917,21 @@ func (m *Messenger) ownChange(evt *events.FBMessage) (r waApplied, ok bool) {
 		return waApplied{keep: true, kind: rowMessage, msg: c.msgs[waNetID(sender, evt.Info.ID)]}, true
 	}
 	msg := c.msgs[m.waTarget(c, evt.Info.Chat, sender, mk)]
-	if msg == nil || msg.wa == nil {
+	if msg == nil || msg.wa == nil || msg.fromBackup {
 		return waApplied{}, false
 	}
 	r.keep, r.target = true, msg.wa
 	return r, true
+}
+
+// changedKept is what a change of msg (an edit or a reaction) applied
+// says: kept with it, unless msg isn't kept itself (the backup's, read
+// again each time, its changes with it).
+func changedKept(kind string, msg *message) waApplied {
+	if msg.fromBackup {
+		return waApplied{kind: kind}
+	}
+	return waApplied{keep: true, kind: kind, target: msg.wa}
 }
 
 // keepWA stores an encrypted message (or an edit or reaction of one) as
@@ -932,7 +1087,7 @@ func (m *Messenger) applyWA(evt *events.FBMessage) waApplied {
 				if !m.waEdit(c, msg, fbid, content.EditMessage) {
 					return waApplied{kind: rowEdit}
 				}
-				return waApplied{keep: true, kind: rowEdit, target: msg.wa}
+				return changedKept(rowEdit, msg)
 			case *waConsumerApplication.ConsumerApplication_Content_ReactionMessage:
 				msg := c.msgs[m.waTarget(c, info.Chat, sender, content.ReactionMessage.GetKey())]
 				emoji := content.ReactionMessage.GetText()
@@ -942,7 +1097,7 @@ func (m *Messenger) applyWA(evt *events.FBMessage) waApplied {
 					return waApplied{kind: rowReaction}
 				}
 				m.changed(c, msg)
-				return waApplied{keep: true, kind: rowReaction, target: msg.wa}
+				return changedKept(rowReaction, msg)
 			case *waConsumerApplication.ConsumerApplication_Content_PollUpdateMessage:
 				return waApplied{} // a vote; polls aren't shown
 			}
@@ -953,12 +1108,20 @@ func (m *Messenger) applyWA(evt *events.FBMessage) waApplied {
 			if rv := p.ApplicationData.GetRevoke(); rv != nil {
 				target := m.waTarget(c, info.Chat, sender, rv.GetKey())
 				msg := c.msgs[target]
+				if msg == nil && !m.replaying && target != "" && target == waNetID(sender, rv.GetKey().GetID()) {
+					// An unsend of a message of the sender's own that isn't
+					// here (older than what this device has): the backup
+					// may give it yet, its unsend filed elsewhere, so that
+					// it went is kept.
+					m.takenBack(c, target)
+					return waApplied{}
+				}
 				if msg == nil || msg.sender != fbid {
 					return waApplied{} // only a message's sender unsends it
 				}
 				ref := msg.wa
 				m.forgetFiles(msg)
-				m.deleted(c, target)
+				m.takenBack(c, target)
 				return waApplied{revoked: ref}
 			}
 			return waApplied{}
@@ -1097,6 +1260,11 @@ func (m *Messenger) waArrived(c *chat, msg *message) waApplied {
 		if len(msg.reactions) == 0 {
 			msg.reactions = old.reactions
 		}
+	} else if m.backupBatch {
+		// New from the backup: history (applyBackupPage), seen elsewhere,
+		// its seen-timer counted from its sending (startTimer). One filling
+		// in a message this device received is still that live message.
+		msg.fromBackup = true
 	}
 	m.startTimer(c, msg)
 	if !m.replaying && msg.expires > 0 && msg.expires <= m.now().UnixMilli() {
@@ -1107,7 +1275,9 @@ func (m *Messenger) waArrived(c *chat, msg *message) waApplied {
 	if m.replaying {
 		m.keep(c, msg)
 		c.activity = max(c.activity, msg.ms)
-		m.recount(c)
+		if !m.backupBatch { // a page of the backup is recounted once
+			m.recount(c)
+		}
 		m.touch(c)
 		return waApplied{keep: true, msg: msg}
 	}
@@ -1437,6 +1607,12 @@ func (m *Messenger) waMedia(t *waMediaTransport.WAMediaTransport, kind proto.Med
 	// otherwise take over its entry (its name, where it's fetched from, its
 	// still), while the media key is held only by the file's own messages.
 	// Without the hash whatsmeow can't check what it downloads, and refuses.
+	if p := m.backupPaths[anc.GetObjectID()]; p != "" && integral != nil {
+		// A message of the encrypted backup: its file is where the backup
+		// says, on WhatsApp's media hosts (applyBackupPage).
+		integral = gproto.CloneOf(integral)
+		integral.DirectPath = gproto.String(p)
+	}
 	hash, mediaKey := integral.GetFileSHA256(), integral.GetMediaKey()
 	if len(hash) == 0 || len(mediaKey) == 0 || integral.GetDirectPath() == "" {
 		return md

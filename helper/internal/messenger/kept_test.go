@@ -4,8 +4,10 @@ package messenger
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
 	"go.mau.fi/whatsmeow/proto/waMediaTransport"
 	waTypes "go.mau.fi/whatsmeow/types"
@@ -21,8 +23,9 @@ func (h *harness) openKept() int {
 	h.t.Helper()
 	h.m.mu.Lock()
 	h.m.sess.WADevice = fakeOwnJID.String()
-	gen := h.m.gen
+	gen, life := h.m.gen, h.m.life
 	h.m.mu.Unlock()
+	h.m.prepareStoreKey(life) // as a connection does before it's made
 	h.m.openStore(gen)
 	if h.kept() == nil {
 		h.t.Fatal("no store")
@@ -48,20 +51,173 @@ func (h *harness) kept() *e2eeStore {
 	return h.m.store
 }
 
-// restart forgets everything but the store's file, as quitting and starting
-// again does, and reads the store back.
+// restart forgets everything but the store's file (and the keychain), as
+// quitting and starting again does, and reads the store back.
 func (h *harness) restart(gen int) {
 	h.t.Helper()
 	h.m.mu.Lock()
 	st := h.m.store
 	h.m.store = nil
+	h.m.storeKey = nil
 	h.m.reset()
 	h.m.self = selfID
 	h.m.ready = true
+	life := h.m.life
 	h.m.mu.Unlock()
 	st.Close()
 	h.rec.reset()
+	h.m.prepareStoreKey(life)
 	h.m.openStore(gen)
+}
+
+// storedCount is how many message rows the store file at path holds.
+func storedCount(t *testing.T, path string) int {
+	t.Helper()
+	st, err := openStore(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var n int
+	if err := st.db.QueryRow(`SELECT count(*) FROM tuimeta_e2ee_message`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// openUnused opens the store as a connection does, with the session naming
+// another account's device, and checks it wasn't used: nothing shown,
+// nothing of this account's put in, no error kept quiet.
+func openUnused(t *testing.T, h *harness, path string, want int) {
+	t.Helper()
+	h.m.mu.Lock()
+	h.m.sess.WADevice = waTypes.JID{User: "100099", Device: 7, Server: waTypes.MessengerServer}.String()
+	gen := h.m.gen
+	h.m.mu.Unlock()
+	h.m.openStore(gen)
+	h.m.mu.Lock()
+	used := h.m.store != nil
+	h.m.mu.Unlock()
+	if used {
+		t.Fatal("the store was used")
+	}
+	if c := h.chat(aliceID); c != nil && c.log.Len() > 0 {
+		t.Error("its messages were shown")
+	}
+	h.load()
+	h.m.receiveWA(waMsg(jid(aliceID), jid(aliceID), "NEW", -1, waText("new"), nil))
+	if n := storedCount(t, path); n != want {
+		t.Errorf("%d kept, want %d: nothing of this account's goes in", n, want)
+	}
+	if errs := h.errorEvents(); len(errs) != 1 || !strings.Contains(errs[0], "aren't connected") {
+		t.Errorf("errors %v", errs)
+	}
+}
+
+func TestAStoreWhoseOwnerCantBeReadIsntUsed(t *testing.T) {
+	h := newHarness(t)
+	path, _ := h.deps.Session.Path(storeFile)
+	keepOne(t, path, "OLD", "kept")
+	// The owner's record can't be read (a busy or damaged file): once it
+	// reads as nobody, the store would be cleared as the session's other
+	// account's.
+	st, err := openStore(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`DROP TABLE tuimeta_e2ee_owner; CREATE TABLE tuimeta_e2ee_owner (id INTEGER PRIMARY KEY, other TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	openUnused(t, h, path, 1)
+}
+
+func TestAConnectionGivenUpLeavesAnotherAccountsStoreAlone(t *testing.T) {
+	h := newHarness(t)
+	path, _ := h.deps.Session.Path(storeFile)
+	keepOne(t, path, "OLD", "another account's")
+	st, err := openStore(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.setOwner(context.Background(), 555); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	// The connection that would open it was given up (a logout, or a login
+	// of that other account, which may be using it now).
+	h.m.mu.Lock()
+	gen := h.m.gen
+	h.m.gen++
+	h.m.mu.Unlock()
+	h.m.openStore(gen)
+	if n := storedCount(t, path); n != 1 {
+		t.Errorf("%d kept: cleared for a connection given up", n)
+	}
+	if errs := h.errorEvents(); len(errs) != 0 {
+		t.Errorf("said for a connection given up: %v", errs)
+	}
+}
+
+func TestAnOlderStoreWithNoSessionIsTheAccountItsDeviceSays(t *testing.T) {
+	h := newHarness(t)
+	path, _ := h.deps.Session.Path(storeFile)
+	keepOne(t, path, "OLD", "still mine")
+	// An older build's store: no owner recorded, but its device is this
+	// account's.
+	st, err := openStore(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := st.container.NewDevice()
+	dev.ID = &fakeOwnJID
+	dev.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{1}, AccountSignature: make([]byte, 64), AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
+	if err := st.container.PutDevice(context.Background(), dev); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	// session.json was lost: the session names nothing.
+	h.m.mu.Lock()
+	h.m.sess = &savedSession{Version: 1}
+	gen := h.m.gen
+	h.m.mu.Unlock()
+	h.m.openStore(gen)
+	h.t.Cleanup(func() {
+		h.m.mu.Lock()
+		st := h.m.store
+		h.m.store = nil
+		h.m.mu.Unlock()
+		if st != nil {
+			st.Close()
+		}
+	})
+	if c := h.chat(aliceID); c == nil || c.log.Len() != 1 {
+		t.Error("the account's own kept messages were dropped")
+	}
+}
+
+func TestAnOlderStoreNothingNamesIsTheLoginsNotCleared(t *testing.T) {
+	h := newHarness(t)
+	path, _ := h.deps.Session.Path(storeFile)
+	keepOne(t, path, "OLD", "still mine")
+	// No owner, no device, and session.json lost.
+	h.m.mu.Lock()
+	h.m.sess = &savedSession{Version: 1}
+	gen := h.m.gen
+	h.m.mu.Unlock()
+	h.m.openStore(gen)
+	h.t.Cleanup(func() {
+		h.m.mu.Lock()
+		st := h.m.store
+		h.m.store = nil
+		h.m.mu.Unlock()
+		if st != nil {
+			st.Close()
+		}
+	})
+	if c := h.chat(aliceID); c == nil || c.log.Len() != 1 {
+		t.Error("kept messages nothing names were cleared")
+	}
 }
 
 // rows is everything the store keeps.

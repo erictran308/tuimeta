@@ -242,8 +242,8 @@ func TestTheFirstLineIsHello(t *testing.T) {
 	if first.Seq != 0 || first.Event != "hello" {
 		t.Fatalf("first line = %s", first.Raw)
 	}
-	// Version 10: a Threads reply's media, and load_comments' box.
-	if v := wiretest.Field[int](t, first, "version"); v != 10 || proto.Version != 10 {
+	// Version 11: Messenger's encrypted backup, restore_history.
+	if v := wiretest.Field[int](t, first, "version"); v != 11 || proto.Version != 11 {
 		t.Errorf("version = %d", v)
 	}
 	nets := wiretest.Field[[]string](t, first, "networks")
@@ -567,5 +567,14 @@ func TestATypingStartThatArrivesAfterItsStopIsDropped(t *testing.T) {
 	}
 	if got := h.stub.typings(); len(got) != 4 || !got[3] {
 		t.Errorf("the network was told %v", got)
+	}
+}
+
+func TestARequestWhileReconnectingSaysSoNotLogIn(t *testing.T) {
+	if e := notReady(proto.Messenger, proto.Connecting); e.Code != proto.NotLoggedIn || !strings.Contains(e.Message, "reconnecting") {
+		t.Errorf("connecting: %v", e)
+	}
+	if e := notReady(proto.Messenger, proto.LoggedOut); !strings.Contains(e.Message, "Log in") {
+		t.Errorf("logged out: %v", e)
 	}
 }

@@ -71,7 +71,7 @@ tuigram:
   file is the one tuimeta listed (its device, inode, size and times; size
   and modification time alone on Windows) and gives exactly its size;
   otherwise nothing of the request is sent.
-- The browser it says it is: the libraries' own (Chrome 141 on Linux), or
+- The browser it says it is: the libraries' own (Chrome 157 on Linux), or
   the Chrome a login named (`login_cookies`' `browser`), saved in the
   network's `session.json` and used for as long as that session lasts.
   WhatsApp, which has no cookies, links as WhatsApp Web in Chrome on this
@@ -373,8 +373,9 @@ store (identity and Signal session keys, sender keys, prekeys) is
 get the same mode) and opened only as your own plain file, never through a
 link in its place, deleted rows overwritten. The encrypted messages received
 or sent since the device was linked are kept there too, the newest 3000 per
-chat: older encrypted history is only in Messenger's PIN-locked backup,
-which neither library can restore, so that's all those chats have. Edits and
+chat. They're the account's, not the device's: when Facebook logs the device
+out (a checkpoint does), the next login registers a new one and they stay;
+only another account's login clears them. Edits and
 reactions are kept with their message only when they changed it (its newest
 edit, each person's reaction), and don't count toward the 3000. So is how
 far each encrypted chat has been read, a time per chat: Messenger's own
@@ -389,15 +390,82 @@ Disappearing messages go when their sender's timer says (from when they were
 sent, or, for a timer that starts once they're seen, from when the chat is
 read here), from tuimeta, `e2ee.db` and the downloads, looked for at start
 and every minute; what you send carries the chat's timer, as the official
-apps' messages do. Someone with a copy of `e2ee.db` can read those messages
-and, until the device is removed from the account, decrypt what's sent to it
-and send as it; with `session.json` too, they have the web session. `logout`
+apps' messages do.
+
+On macOS, what those messages say (each one's decrypted payload) and the
+backup's keys (below) are encrypted in `e2ee.db`, with AES-256-GCM, each
+bound to its row, under a key kept in the user's default keychain (the login
+keychain), named "tuimeta: Messenger's encrypted chats" (service `tuimeta`).
+It's got once a run, before Messenger connects (a locked keychain's
+password dialog doesn't count against the connection's deadline), and
+deleted from the keychain at `logout`. The store records where its key was
+made: a copy of the folder (another `TM_DATA_DIR`, a backup put back
+elsewhere) seals everything again under a key of its own at its first start,
+so logging out of one copy never takes the other's key. The old place's key
+stays: a place that isn't there may only be out of reach (a disk not
+mounted). A key not found is taken as gone, and what it sealed dropped, only
+when the default keychain is there and searched (`security default-keychain`
+and `list-keychains`): with `HOME` pointing elsewhere every key looks gone,
+so then nothing is kept or dropped that run. The helper is pure Go, so it asks
+macOS's own `/usr/bin/security` for it:
+the key goes in on that tool's standard input, never its command line, and
+the item trusts only that tool, so it never asks for anything once it's
+there (a locked keychain asks for the login password). The key isn't in the
+data folder, so its copies and backups (Time Machine) don't open those
+messages; anything running as you can still ask the keychain for it, as it
+can read your files. What an older build kept in the clear is encrypted at
+the first start, and the file rewritten (`VACUUM`) so no copy stays in its
+free pages. A key gone from the keychain (deleted, or the folder copied to
+another computer) takes what it encrypted with it; a keychain that can't be
+asked leaves those messages unread and keeps nothing new until it can. Who
+sent what to which chat and when, how far chats were read, and whatsmeow's
+own store stay as they are. On Linux and Windows nothing is encrypted yet.
+Someone with a copy of `e2ee.db` (and, on macOS, the key) can read those
+messages and, until the device is removed from the account, decrypt what's
+sent to it and send as it; with `session.json` too, they have the web
+session.
+
+Older encrypted history is in Messenger's encrypted backup, which
+facebook.com restores with the 6-digit PIN set in Messenger ("Chat history
+is missing"). `restore_history` does the same, with mautrix-meta's
+`securehistory`: the PIN goes into an OPAQUE login with the servers that keep
+the backup's key (`VestaServerGraphQLLoginProvider…`, so the PIN itself isn't
+sent), which counts wrong ones; the recovery code it gives unlocks the
+backup's keys (its "virtual device"), from which this device is added to the
+backup (`EBAddDeviceMutation`, with the encrypted-chat device's identity key),
+as facebook.com adds the browser. The PIN and the recovery code are kept only
+for that exchange, never logged. The backup device's keys (the mailbox's root
+key, the epochs that decrypt its pages) are kept in `e2ee.db` once Meta has
+given the device its id (they're no use before), and let go when Facebook ends
+tuimeta's encrypted-chat device and a new one registers (`:restore` then adds
+that one, as facebook.com asks for the PIN in a new session); they read the whole backup,
+so they're encrypted on macOS as above. Then `history` continues an encrypted chat from the backup
+(`EBMessageRangeQueryForThreadsQuery`) once what this device has runs out,
+after filling the gaps in it first: when a new device registers while
+messages are kept (the last was logged out), the stretch from the newest
+kept message to then is noted (`tuimeta_e2ee_gap`, the newest 16), and read
+from the backup before anything older:
+those pages are decrypted, applied as history (no events but for messages
+landing among ones already given, which come as late messages; nothing counted
+unread, disappeared ones left out) and never kept on disk, nor are changes
+to them: a reaction or edit you make here to one of them shows again after a
+restart only if the backup has it (tuimeta uploads nothing to it). Their files are
+fetched as any encrypted file is, from the path the backup gives on
+WhatsApp's media hosts, only on `download`. Nothing is ever uploaded to the
+backup, not even what's sent from tuimeta (mautrix-meta's connector uploads
+what it sends; the helper doesn't). If the backup stops answering this device
+(`should_delete_mailbox`, or another backup answers, or its epochs don't follow from the device's while no other chat's page that could bring them is on its way), its keys are forgotten and it's `locked` again; a chat whose pages fail three times in a row for another reason (Messenger answering with an error, or a page whose keys can't be read; not being offline) stops asking until the next login, and the keys stay. The backup's messages never get read receipts: they were read elsewhere, before this device saw the chat. With no key from the keychain that run, no restore is made, as its keys couldn't be kept.
+`logout` forgets them with the rest, and takes the store's key out of the
+keychain.
+
+`logout`
 is local: it disconnects, deletes the device from the store and wipes
 `messenger/`, but never calls facebook.com's own log-out, so the web session
 the cookies belong to stays valid (the browser tab that holds them included)
 until the user ends it themselves. tuimeta's encrypted-chat device is also
-never removed from the account server-side (Facebook offers web clients no
-call for it); remove it in Messenger's settings if you want it gone there.
+never removed from the account server-side (whatsmeow has had a call for it
+since November 2026, and messagix one for facebook.com's log-out, but tuimeta
+calls neither); remove it in Messenger's settings if you want it gone there.
 
 What goes to Facebook without tuimeta asking, and why it's kept:
 
@@ -419,6 +487,12 @@ What goes to Facebook without tuimeta asking, and why it's kept:
 - The encrypted chats' socket, connected as an active (not passive) device so
   messages are delivered to it, with its keepalive pings and prekey uploads
   when the server runs low.
+- Once each connection to Messenger, when its encrypted chats first connect,
+  whether the account has a PIN
+  backup (`useMWEncryptedBackupsFetchBackupIdsV2Query`, a read the website
+  makes to offer the PIN), unless this device reads it already or an earlier
+  ask on that connection got an answer. That's how tuimeta knows to offer
+  `:restore`.
 - Encrypted delivery acknowledgements, which the protocol needs: an ack of
   each message and a delivery receipt of the "inactive" kind, which the
   official apps don't show; "sender" receipts to your own devices for what you
@@ -560,7 +634,12 @@ What goes to WhatsApp without tuimeta asking, and why it's kept:
   sender a device got it but not that anyone saw it; "sender" receipts to
   your own devices for what you sent from them; receipts for the history
   sync blobs the phone sends; a retry request to the sender (and a request
-  to your phone) for a message that couldn't be decrypted.
+  to your phone, except for a view-once message or one its sender dropped)
+  for a message that couldn't be decrypted. Status updates your contacts
+  post get the same ack and "inactive" delivery receipt (never a "viewed"
+  one), and a retry request when they can't be decrypted, though tuimeta
+  never shows them: whatsmeow has handled them as messages since November
+  2026, and holding the ack back would only have them sent again.
 - Reads that tell nobody anything: the history sync blobs and the app state
   (your contact names, which chats are muted, archived or pinned), groups'
   details when a message comes from a group not known yet or a group's

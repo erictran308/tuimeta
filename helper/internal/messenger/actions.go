@@ -256,6 +256,10 @@ func (m *Messenger) sendEncrypted(ctx context.Context, c *chat, out *backend.Out
 		return err
 	}
 	m.mu.Lock()
+	if c.kindUnknown() {
+		m.mu.Unlock()
+		return errUnsure
+	}
 	jid := c.jid()
 	own := e2ee.OwnJID().ToNonAD()
 	m.mu.Unlock()
@@ -507,6 +511,11 @@ func (m *Messenger) waKey(msg *message) *waCommon.MessageKey {
 	return key
 }
 
+// errUnsure is what sending says in an encrypted chat whose kind (one
+// person's, or a group's) nothing has said yet: its address would be a
+// guess.
+var errUnsure = proto.Err(proto.NetworkError, "Messenger hasn't said yet whose chat this is; try again in a moment.")
+
 // sendOwn sends a consumer message about msg (an edit, a reaction, an
 // unsend) in an encrypted chat and keeps it like any sent from here.
 func (m *Messenger) sendOwn(ctx context.Context, c *chat, payload *waConsumerApplication.ConsumerApplication) (*events.FBMessage, error) {
@@ -515,6 +524,10 @@ func (m *Messenger) sendOwn(ctx context.Context, c *chat, payload *waConsumerApp
 		return nil, err
 	}
 	m.mu.Lock()
+	if c.kindUnknown() {
+		m.mu.Unlock()
+		return nil, errUnsure
+	}
 	jid := c.jid()
 	m.mu.Unlock()
 	id := strconv.FormatInt(methods.GenerateEpochID(), 10)
@@ -627,7 +640,7 @@ func (m *Messenger) Delete(ctx context.Context, ref backend.MessageRef) error {
 		var st *e2eeStore
 		m.locked(func() {
 			ref = msg.wa
-			m.deleted(c, msg.netID)
+			m.takenBack(c, msg.netID)
 			st = m.store
 		})
 		if st != nil {
@@ -700,10 +713,15 @@ func (m *Messenger) MarkRead(ctx context.Context, ref backend.MessageRef) error 
 		return err
 	}
 	if c.request {
+		// A request gets none until it's accepted.
 		m.mu.Unlock()
 		return nil
 	}
 	upTo := msg.ms
+	// A chat whose kind nothing has said gets its Facebook receipt, and no
+	// encrypted ones, whose address isn't known. There are none it could
+	// owe: anyone's encrypted message in it says its kind (waChat).
+	guessed := c.kindUnknown()
 	from := c.readUpTo
 	waFrom := c.receipted
 	thread := c.threadKey()
@@ -723,7 +741,9 @@ func (m *Messenger) MarkRead(ctx context.Context, ref backend.MessageRef) error 
 			fb = fb || other.ms > from
 			continue
 		}
-		if other.ms <= waFrom {
+		// The backup's messages are history, read elsewhere before this
+		// device saw them: nobody is told they were read now.
+		if other.ms <= waFrom || other.fromBackup || guessed {
 			continue
 		}
 		sender := waTypes.EmptyJID
@@ -774,6 +794,10 @@ func (m *Messenger) SetTyping(ctx context.Context, ref backend.ChatRef, typing b
 		return err
 	}
 	encrypted := m.sendsEncrypted(c)
+	if encrypted && c.kindUnknown() {
+		m.mu.Unlock()
+		return nil // nowhere known to say it yet
+	}
 	jid, thread, group, ttype := c.jid(), c.threadKey(), c.kind == proto.Group, c.ttype
 	m.mu.Unlock()
 	if encrypted {

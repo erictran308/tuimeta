@@ -100,6 +100,26 @@ type LoginCodeEvent struct {
 	Expires int64   `json:"expires"`
 }
 
+// HistoryState is where Messenger's encrypted backup stands for this device.
+type HistoryState string
+
+const (
+	HistoryNone     HistoryState = "none"     // no PIN backup
+	HistoryLocked   HistoryState = "locked"   // one this device can't read yet
+	HistoryRestored HistoryState = "restored" // open to this device
+	HistoryUnknown  HistoryState = "unknown"  // it couldn't be asked
+)
+
+// EncryptedHistoryEvent says whether the account's encrypted backup is open
+// to this device; AttemptsLeft is how many wrong PINs Messenger still allows,
+// when it said.
+type EncryptedHistoryEvent struct {
+	Event        string       `json:"event"`
+	Network      Network      `json:"network"`
+	State        HistoryState `json:"state"`
+	AttemptsLeft *int         `json:"attempts_left,omitempty"`
+}
+
 type ErrorEvent struct {
 	Event   string  `json:"event"`
 	Network Network `json:"network,omitempty"`

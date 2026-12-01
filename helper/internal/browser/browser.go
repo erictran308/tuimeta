@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Package browser is the web browser the helper says it is to Facebook and
-// Instagram. Left alone, it's the libraries' own: Chrome 141 on Linux, what
+// Instagram. Left alone, it's the libraries' own: Chrome 157 on Linux, what
 // every mautrix-meta client says. Named at login ("Chrome 150.0.7712.45"),
 // it's that Chrome on this computer's system, so a session whose cookies
 // came from that browser keeps looking like it rather than like a second

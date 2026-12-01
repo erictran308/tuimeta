@@ -319,6 +319,96 @@ func TestAnotherAccountsKeptMessagesAreNeverShown(t *testing.T) {
 	}
 }
 
+// keepOne puts a message from Alice in the store at path, as an older build
+// would have: with nothing saying whose it is.
+func keepOne(t *testing.T, path, id, text string) {
+	t.Helper()
+	st, err := openStore(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	app, _ := gproto.Marshal(waMsg(jid(aliceID), jid(aliceID), id, -1, waText(text), nil).FBApplication)
+	if err := st.put(context.Background(), storedMessage{Chat: jid(aliceID).String(), Sender: jid(aliceID).String(), ID: id, TS: base, App: app}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKeptMessagesOutliveTheDeviceBeingLoggedOut(t *testing.T) {
+	h := newHarness(t)
+	gen := h.openKept()
+	h.load()
+	h.m.receiveWA(waMsg(jid(aliceID), jid(aliceID), "K1", -1, waText("still mine"), nil))
+	// Facebook logs the device out (a checkpoint), and the session is saved
+	// without one before tuimeta quits.
+	h.m.forgetDevice(gen)
+	h.restart(gen)
+	if c := h.chat(aliceID); c == nil || c.log.Len() != 1 || c.log.All()[0].Text != "still mine" {
+		t.Fatal("the account's own kept messages were dropped with its device")
+	}
+}
+
+func TestAnOlderBuildsStoreStaysWithTheSessionsAccountWhenItsDeviceIsGone(t *testing.T) {
+	h := newHarness(t) // the session names this account and no device
+	path, _ := h.deps.Session.Path(storeFile)
+	keepOne(t, path, "OLD", "from before")
+	h.m.mu.Lock()
+	gen := h.m.gen
+	h.m.mu.Unlock()
+	h.m.openStore(gen)
+	defer h.m.store.Close()
+	if c := h.chat(aliceID); c == nil || c.log.Len() != 1 {
+		t.Fatal("the account's kept messages were dropped")
+	}
+	if owner, err := h.m.store.owner(context.Background()); err != nil || owner != selfID {
+		t.Errorf("owner %d, %v; want %d", owner, err, selfID)
+	}
+}
+
+func TestAnOlderBuildsStoreIsClearedWhenAnotherAccountLogsIn(t *testing.T) {
+	h := newHarness(t)
+	path, _ := h.deps.Session.Path(storeFile)
+	keepOne(t, path, "OLD", "account A's")
+	h.m.mu.Lock()
+	// The saved session is still A's, its device dropped; B logs in, and
+	// B's session takes its place only once B's socket has synced, after
+	// the store is opened.
+	h.m.sess.UserID, h.m.sess.WADevice = 555, ""
+	gen := h.m.gen
+	h.m.mu.Unlock()
+	h.m.openStore(gen)
+	defer h.m.store.Close()
+	if c := h.chat(aliceID); c != nil && c.log.Len() > 0 {
+		t.Error("account A's messages were read back for B")
+	}
+}
+
+func TestAStoreRecordedForAnotherAccountIsCleared(t *testing.T) {
+	h := newHarness(t)
+	path, _ := h.deps.Session.Path(storeFile)
+	keepOne(t, path, "Z", "not yours")
+	st, err := openStore(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.setOwner(context.Background(), 555); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	h.m.mu.Lock()
+	h.m.sess.WADevice = fakeOwnJID.String() // what the session says doesn't outweigh the store
+	gen := h.m.gen
+	h.m.mu.Unlock()
+	h.m.openStore(gen)
+	defer h.m.store.Close()
+	if c := h.chat(aliceID); c != nil && c.log.Len() > 0 {
+		t.Error("another account's messages were read back")
+	}
+	if owner, _ := h.m.store.owner(context.Background()); owner != selfID {
+		t.Errorf("owner %d; want %d", owner, selfID)
+	}
+}
+
 func TestEncryptedGroupsAreAskedForTheirDetails(t *testing.T) {
 	h := newHarness(t)
 	h.load()

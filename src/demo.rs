@@ -34,7 +34,7 @@ use crate::settings::Settings;
 use crate::ui;
 
 // People, by user id.
-const ME: i64 = 1;
+pub(crate) const ME: i64 = 1;
 const MAYA: i64 = 2;
 const LEO: i64 = 3;
 const PRIYA: i64 = 4;

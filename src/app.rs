@@ -24,11 +24,14 @@ use crate::images::{self, ImageEvent, Images};
 use crate::messages::{
     Editable, Editing, Link, MediaFile, OpenChat, Preview, Replied, SendState, link_host,
 };
-use crate::meta::{AccountState, CommentInfo, FeedPost, Meta, MetaEvent, Network, Page};
+use crate::meta::{
+    AccountState, BackupState, CommentInfo, Failure, FeedPost, Meta, MetaEvent, Network, Page,
+};
 use crate::motion::{self, Motion};
 use crate::notify::{self, Note, Notifications, Notifier};
 use crate::pepper::{self, Pepper, Placed};
 use crate::picker::{ChatPicker, Choice};
+use crate::pin::PinPrompt;
 use crate::player::{self, Player, PlayerEvent};
 use crate::reactions::{self, ReactMenu};
 use crate::settings::{self, Settings, Side};
@@ -210,6 +213,14 @@ pub struct Account {
     pub name: Option<String>,
     /// What to do about it, when it's in trouble.
     pub error: Option<String>,
+}
+
+/// What the helper said of a network's encrypted backup (Messenger's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Backup {
+    pub state: BackupState,
+    /// How many wrong PINs Messenger still allows, when it said.
+    pub attempts_left: Option<u32>,
 }
 
 /// Something in a message, or a post of a feed, that Enter opens or `y`
@@ -630,14 +641,16 @@ pub enum Command {
     Logout,
     Following,
     ForYou,
+    Restore,
 }
 
 impl Command {
-    pub const ALL: [Command; 4] = [
+    pub const ALL: [Command; 5] = [
         Command::Login,
         Command::Logout,
         Command::Following,
         Command::ForYou,
+        Command::Restore,
     ];
 
     pub fn name(self) -> &'static str {
@@ -646,6 +659,7 @@ impl Command {
             Command::Logout => "logout",
             Command::Following => "following",
             Command::ForYou => "for-you",
+            Command::Restore => "restore",
         }
     }
 
@@ -655,6 +669,7 @@ impl Command {
             Command::Logout => "Log out of the network of the chat under the cursor (asks first)",
             Command::Following => "Threads: the accounts you follow, newest first",
             Command::ForYou => "Threads: For you, the posts Threads picks",
+            Command::Restore => "Messenger: older encrypted messages, with your backup's PIN",
         }
     }
 
@@ -748,6 +763,18 @@ pub struct App {
     /// puts back.
     pub resizing: Option<Resizing>,
     pub confirm: Option<Confirm>,
+    /// `:restore`: the PIN of Messenger's encrypted backup.
+    pub pin: Option<PinPrompt>,
+    /// What the helper last said of each network's encrypted backup.
+    pub backups: HashMap<Network, Backup>,
+    /// Networks whose locked backup was mentioned this run, once.
+    told_backup: HashSet<Network>,
+    /// The network a PIN went out for, and that try's number, until its
+    /// answer comes: one at a time, so an answer is always the popup's,
+    /// even one reopened since, and never one sent before a logout.
+    restoring: Option<(Network, u64)>,
+    /// The PINs sent this run, which number each try.
+    restore_attempts: u64,
     pub settings: Settings,
     settings_path: PathBuf,
     /// Every theme, read again whenever `?` opens, so changes to a file show.
@@ -901,6 +928,11 @@ impl App {
             completion: None,
             resizing: None,
             confirm: None,
+            pin: None,
+            backups: HashMap::new(),
+            told_backup: HashSet::new(),
+            restoring: None,
+            restore_attempts: 0,
             settings,
             themes: Themes::load(&settings_path.with_file_name("themes")),
             sounds: Sounds::load(&settings_path.with_file_name("sounds")),
@@ -1222,6 +1254,18 @@ impl App {
                     login.input.insert_str(line);
                 }
             }
+            // Only a PIN goes in, never into the chat behind it, and not
+            // while a confirmation is over it, where it couldn't be seen:
+            // then it goes nowhere.
+            Event::Paste(text) if self.pin.is_some() && matches!(self.screen, Screen::Main) => {
+                if self.confirm.is_none()
+                    && let Some(pin) = self.pin.as_mut()
+                {
+                    pin.paste(&text);
+                }
+                // What was pasted may be the PIN: it doesn't stay.
+                crate::meta::overwrite(&mut text.into_bytes());
+            }
             Event::Paste(text) if self.picker.is_some() => {
                 // A pasted name goes into the search, on one line.
                 let text = text::clean(&text).replace(['\n', '\t'], " ");
@@ -1316,6 +1360,16 @@ impl App {
                     self.on_login_code(network, qr, pairing, expires)
                 }
             }
+            MetaEvent::EncryptedHistory {
+                network,
+                state,
+                attempts_left,
+            } => self.on_backup(network, state, attempts_left),
+            MetaEvent::Restored {
+                network,
+                attempt,
+                result,
+            } => self.on_restored(network, attempt, result),
             // Not the login's answer, which is `LoggedIn` for its attempt:
             // it may be about another network or request, and a link goes
             // on waiting, its codes still shown and Esc still cancelling it.
@@ -1374,8 +1428,10 @@ impl App {
                 let now = unix_now();
                 self.chats
                     .set_presence(user.id, user.active_at.map(|at| Presence::of(at, now)));
-                if user.is_self {
-                    self.chats.set_my_id(user.network, user.id);
+                // Logged in as someone else, with no logout between: this
+                // may come before the account's Ready.
+                if user.is_self && self.chats.set_my_id(user.network, user.id) {
+                    self.forget_backup(user.network);
                 }
             }
             MetaEvent::Message(message) => self.on_message(&message),
@@ -1446,7 +1502,8 @@ impl App {
                 chat_id,
                 page,
                 messages,
-            } => self.on_history(chat_id, page, messages),
+                has_more,
+            } => self.on_history(chat_id, page, messages, has_more),
             MetaEvent::Replied {
                 chat_id,
                 message_id,
@@ -1558,7 +1615,10 @@ impl App {
         match state {
             AccountState::Ready => {
                 if let Some(id) = user_id {
-                    self.chats.set_my_id(network, id);
+                    // Logged in as someone else, with no logout between.
+                    if self.chats.set_my_id(network, id) {
+                        self.forget_backup(network);
+                    }
                     if let Some(name) = name {
                         self.users.insert(id, name);
                     }
@@ -1629,11 +1689,41 @@ impl App {
                 choose.error = error;
                 self.screen = Screen::Login(Box::new(choose));
                 // A warning from the chats screen would come back after the
-                // next login, about what's past, perhaps another account.
+                // next login, about what's past, perhaps another account;
+                // so would the PIN popup.
                 self.confirm = None;
+                self.pin = None;
             }
             Screen::Main => {}
         }
+    }
+
+    /// Whether the chat reads an encrypted backup a page at a time now
+    /// (Messenger's, restored): its history can come late, and a page
+    /// with nothing new can still have more after it.
+    fn reads_backup(&self, chat_id: i64) -> bool {
+        self.chats.is_encrypted(chat_id)
+            && self.chats.network(chat_id).is_some_and(|n| {
+                n.has_backup()
+                    && self
+                        .backups
+                        .get(&n)
+                        .is_some_and(|b| b.state == BackupState::Restored)
+            })
+    }
+
+    /// Forgets what's known of a network's encrypted backup: it's the
+    /// account's, the next one may have another, and a PIN typed now would
+    /// go to that one. The next account's locked backup is news again.
+    fn forget_backup(&mut self, network: Network) {
+        self.backups.remove(&network);
+        if self.pin.as_ref().is_some_and(|p| p.network == network) {
+            self.pin = None;
+        }
+        if self.restoring.is_some_and(|(n, _)| n == network) {
+            self.restoring = None;
+        }
+        self.told_backup.remove(&network);
     }
 
     /// A network was logged out of, here or elsewhere: its chats, and what
@@ -1669,6 +1759,7 @@ impl App {
         }
         self.chats.forget(network);
         self.feeds_kept.remove(&network);
+        self.forget_backup(network);
         self.loading_chats.remove(&network);
         self.loaded_chats.remove(&network);
         self.picker = None;
@@ -1691,7 +1782,9 @@ impl App {
         chat_id: i64,
         page: Page,
         messages: Option<Vec<crate::meta::Message>>,
+        has_more: bool,
     ) {
+        let reads_backup = self.reads_backup(chat_id);
         // Ignore pages for a chat that was closed, or a request that was
         // replaced (e.g. by jumping elsewhere), while it was in flight.
         let Some(open) = self
@@ -1702,12 +1795,29 @@ impl App {
             return;
         };
         open.loading = None;
+        // Answered before the backup opened: it may say there's no more.
+        let reopened = std::mem::take(&mut open.reopened)
+            .then(|| self.chats.network(chat_id))
+            .flatten();
         let Some(messages) = messages else {
+            if let Some(network) = reopened {
+                self.reopen_encrypted_history(network);
+            }
             return;
         };
         let got = messages.len();
         open.add_page(page, messages.iter().map(|m| (m.id, m.into())).collect());
-        if open.messages.len() < MIN_LOADED && got > 0 {
+        // A page going back that brought nothing older isn't the chat's
+        // start when the helper says there's more (an encrypted chat's
+        // backup, read a page at a time): the next scroll up asks again.
+        if has_more && reads_backup && matches!(page, Page::Latest | Page::Older(_)) {
+            open.all_loaded = false;
+        }
+        let short = open.messages.len() < MIN_LOADED && got > 0;
+        if let Some(network) = reopened {
+            self.reopen_encrypted_history(network);
+        }
+        if short {
             self.load_older_messages();
         }
     }
@@ -1716,14 +1826,17 @@ impl App {
     fn on_message(&mut self, message: &crate::meta::Message) {
         self.chats.on_message(message);
         let sender = crate::messages::Sender::User(message.sender_id);
-        if !message.outgoing {
+        // History from the backup is no sign someone stopped typing.
+        let history = message.history;
+        if !message.outgoing && !history {
             self.chats.stop_typing(message.chat_id, sender);
         }
         // Nobody sees a message come in while they're away or a popup is
         // over the chat.
         let seen = self.present() && !self.popup_over_chat();
         if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == message.chat_id) {
-            let new = !open.messages.contains_key(&message.id);
+            // History from the backup (filling a gap) didn't just arrive.
+            let new = !open.messages.contains_key(&message.id) && !history;
             open.upsert(message);
             // Someone else's glows as it comes in, if it's in sight: seen,
             // and the view following the newest messages. A theme whose
@@ -1828,6 +1941,7 @@ impl App {
             .is_none_or(|&last| message.id > last);
         if self.notify_with == Notifications::Off
             || message.outgoing
+            || message.history
             || message.state != crate::meta::MessageState::Sent
             || message.date < self.notify_since
             || !new
@@ -1888,12 +2002,15 @@ impl App {
             return;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // Not while typing: in Insert mode, the prompt, or the picker's search.
+        // Not while typing: in Insert mode, the prompt, the picker's search,
+        // or the PIN's popup (where it closes the popup, as in the others;
+        // quitting as a PIN is checked would leave its exchange half done).
         if ctrl
             && key.code == KeyCode::Char('c')
             && self.focus != Focus::Input
             && self.prompt.is_none()
             && self.picker.is_none()
+            && self.pin.is_none()
         {
             self.quit();
             return;
@@ -1902,6 +2019,7 @@ impl App {
         match self.screen {
             Screen::Login(_) => self.on_login_key(key),
             Screen::Main if self.confirm.is_some() => self.on_confirm_key(key),
+            Screen::Main if self.pin.is_some() => self.on_pin_key(key, ctrl),
             Screen::Main if self.photo_view.is_some() => self.on_viewer_key(key),
             Screen::Main if self.settings_menu.is_some() => self.on_settings_key(key, ctrl),
             Screen::Main if self.delete_menu.is_some() => self.on_delete_key(key),
@@ -2569,6 +2687,7 @@ impl App {
                 Some(Command::Logout) => self.ask_to_log_out(),
                 Some(Command::Following) => self.show_threads_feed(true),
                 Some(Command::ForYou) => self.show_threads_feed(false),
+                Some(Command::Restore) => self.ask_for_pin(),
                 None => self.status = Some(format!("Not a command: {query}")),
             },
         }
@@ -3660,6 +3779,7 @@ impl App {
     /// or settings. A popup fades in as it comes up.
     pub fn popup_up(&self) -> bool {
         self.confirm.is_some()
+            || self.pin.is_some()
             || self.settings_menu.is_some()
             || self.delete_menu.is_some()
             || self.react_menu.is_some()
@@ -3688,6 +3808,218 @@ impl App {
     fn open_externally(&mut self, target: &str) {
         if let Err(e) = open_externally(target) {
             self.status = Some(format!("Couldn't open it: {e}"));
+        }
+    }
+
+    /// `:restore`: the popup for the PIN of Messenger's encrypted backup,
+    /// once Messenger says there's one to open; else why not.
+    fn ask_for_pin(&mut self) {
+        let network = Network::Messenger;
+        let ready = self
+            .accounts
+            .get(&network)
+            .is_some_and(|a| a.state == AccountState::Ready);
+        let backup = self.backups.get(&network).copied().filter(|_| ready);
+        match backup.map(|b| b.state) {
+            // Unknown: Messenger couldn't be asked, and the helper asks
+            // again for the PIN's sake.
+            Some(BackupState::Locked | BackupState::Unknown) => {
+                let mut pin = PinPrompt::new(network);
+                if backup.and_then(|b| b.attempts_left) == Some(0) {
+                    pin.locked = true;
+                    pin.error = Some("No tries are left: Messenger has locked this backup.".into());
+                }
+                // A PIN sent before it was closed is still being checked:
+                // its answer is this popup's, and nothing more goes out
+                // until it comes.
+                pin.sending = self.restoring.is_some_and(|(n, _)| n == network);
+                self.pin = Some(pin);
+            }
+            Some(BackupState::NoBackup) => {
+                self.status = Some("Messenger has no PIN backup for this account.".into())
+            }
+            Some(BackupState::Restored) => {
+                self.status = Some("Messenger's encrypted history is already restored.".into())
+            }
+            None => self.status = Some("Messenger's encrypted chats aren't connected yet.".into()),
+        }
+    }
+
+    /// The PIN popup takes all keys while it's up. Only Enter with all six
+    /// digits sends them, once; nothing is tried again by itself.
+    fn on_pin_key(&mut self, key: KeyEvent, ctrl: bool) {
+        let Some(pin) = self.pin.as_mut() else {
+            return;
+        };
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => self.pin = None,
+            KeyCode::Char('c') if ctrl => self.pin = None,
+            KeyCode::Char('u') if ctrl => pin.clear(),
+            KeyCode::Char(c) if !ctrl && !alt => pin.push(c),
+            KeyCode::Backspace => pin.backspace(),
+            KeyCode::Enter => {
+                if let Some(digits) = pin.take() {
+                    self.restore_attempts += 1;
+                    self.restoring = Some((pin.network, self.restore_attempts));
+                    self.meta
+                        .restore_history(pin.network, digits.as_str(), self.restore_attempts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What the helper says of a network's encrypted backup.
+    fn on_backup(&mut self, network: Network, state: BackupState, attempts_left: Option<u32>) {
+        let before = self.backups.insert(
+            network,
+            Backup {
+                state,
+                attempts_left,
+            },
+        );
+        // A popup up for a backup that's gone, or open already, has nothing
+        // to take: it closes, saying so (one checking a PIN waits for its
+        // answer).
+        if matches!(state, BackupState::NoBackup | BackupState::Restored)
+            && self
+                .pin
+                .as_ref()
+                .is_some_and(|p| p.network == network && !p.sending)
+        {
+            self.pin = None;
+            if state == BackupState::NoBackup {
+                self.status = Some("Messenger has no PIN backup for this account.".into());
+            }
+        }
+        // No tries left (used up on another device, say): a popup up for it
+        // takes nothing more.
+        if state == BackupState::Locked
+            && attempts_left == Some(0)
+            && let Some(pin) = self
+                .pin
+                .as_mut()
+                .filter(|p| p.network == network && !p.sending)
+        {
+            pin.clear();
+            pin.locked = true;
+            pin.error = Some("No tries are left: Messenger has locked this backup.".into());
+        } else if matches!(state, BackupState::Locked | BackupState::Unknown)
+            && attempts_left != Some(0)
+            && let Some(pin) = self
+                .pin
+                .as_mut()
+                .filter(|p| p.network == network && p.locked && !p.sending)
+        {
+            // Tries again (the PIN reset in Messenger's app, a backup made
+            // anew): the popup takes the PIN again.
+            pin.locked = false;
+            pin.error = None;
+        }
+        // A PIN being checked says what came of it when it's answered: the
+        // news of the backup that comes first isn't told apart.
+        let checking = self.restoring.is_some_and(|(n, _)| n == network);
+        match state {
+            // Said once a run: the popup never opens by itself.
+            // Nor while the popup is up: it says it all there.
+            // Closed again after it was open (a new encrypted-chat device):
+            // that's news too.
+            BackupState::Locked
+                if before.map(|b| b.state) == Some(BackupState::Restored) && self.pin.is_none() =>
+            {
+                self.told_backup.insert(network);
+                let detail = match attempts_left {
+                    Some(0) => "Messenger has locked it: no PIN tries are left",
+                    _ => ":restore asks for your Messenger PIN again",
+                };
+                self.show_toast("Encrypted history closed", detail)
+            }
+            BackupState::Locked
+                if self.told_backup.insert(network) && self.pin.is_none() && !checking =>
+            {
+                // With no tries left, :restore can't help.
+                let detail = match attempts_left {
+                    Some(0) => "Messenger has locked it: no PIN tries are left",
+                    _ => ":restore asks for your Messenger PIN",
+                };
+                self.show_toast("Older encrypted messages are in a backup", detail)
+            }
+            BackupState::Restored if before.map(|b| b.state) != Some(BackupState::Restored) => {
+                self.reopen_encrypted_history(network)
+            }
+            _ => {}
+        }
+    }
+
+    /// The answer to the PIN sent. A wrong one leaves the popup up, emptied,
+    /// with the helper's word on the tries left; none left, it takes no
+    /// more. With the popup closed meanwhile, the answer still shows.
+    fn on_restored(&mut self, network: Network, attempt: u64, result: Result<(), Failure>) {
+        if self.restoring != Some((network, attempt)) {
+            return; // its network was logged out of since
+        }
+        self.restoring = None;
+        let failure = match result {
+            Ok(()) => {
+                if self.pin.as_ref().is_some_and(|p| p.network == network) {
+                    self.pin = None;
+                }
+                // The encrypted chat open went further back as the
+                // helper's `restored` came, before this answer (on_backup).
+                self.show_toast(
+                    "Encrypted history restored",
+                    "older messages come as you scroll up",
+                );
+                return;
+            }
+            Err(failure) => failure,
+        };
+        let message = text::clean(&failure.message);
+        // No backup to take a PIN: the popup has nothing to ask for.
+        if failure.code == "not_found" {
+            if self.pin.as_ref().is_some_and(|p| p.network == network) {
+                self.pin = None;
+            }
+            self.status = Some(message);
+            return;
+        }
+        match self.pin.as_mut().filter(|p| p.network == network) {
+            Some(pin) => {
+                pin.sending = false;
+                pin.clear();
+                pin.locked = failure.code == "pin_locked";
+                pin.error = Some(message);
+            }
+            None => self.show_toast("Encrypted history not restored", &message),
+        }
+    }
+
+    /// The backup was opened: the open encrypted chat, which may have shown
+    /// all it had, can go further back, at once if the view is near its top.
+    fn reopen_encrypted_history(&mut self, network: Network) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        if self.chats.network(open.chat_id) != Some(network)
+            || !self.chats.is_encrypted(open.chat_id)
+        {
+            return;
+        }
+        if open.loading.is_some() {
+            // Its answer comes first, then this again (on_history).
+            open.reopened = true;
+            return;
+        }
+        if !open.all_loaded {
+            return;
+        }
+        open.all_loaded = false;
+        let at = open
+            .cursor_id()
+            .map_or(0, |id| open.messages.range(..id).count());
+        if at < LOAD_AHEAD || open.messages.len() < MIN_LOADED {
+            self.load_older_messages();
         }
     }
 
@@ -3881,9 +4213,21 @@ impl App {
             self.status = Some("The paste came after you left the messages: p pastes again".into());
             return;
         }
-        // Nor under the photo viewer, out of sight.
-        if self.photo_view.is_some() {
-            self.status = Some("The paste came while a photo was open: p pastes again".into());
+        // Nor under the photo viewer or the PIN's popup, out of sight: one
+        // read as the PIN's popup opened may well be the PIN.
+        if self.photo_view.is_some() || self.pin.is_some() {
+            self.status = Some(if self.photo_view.is_some() {
+                "The paste came while a photo was open: p pastes again".into()
+            } else {
+                "The paste came while a popup was open: p pastes again".into()
+            });
+            // Under the PIN's popup, what was copied may be the PIN: it
+            // doesn't stay, as a paste into the popup doesn't.
+            if self.pin.is_some()
+                && let Ok(Paste::Text(text)) = pasted.content
+            {
+                crate::meta::overwrite(&mut text.into_bytes());
+            }
             return;
         }
         match pasted.content {
@@ -4197,6 +4541,12 @@ impl App {
             return;
         }
         let Some(index) = open.move_cursor(delta) else {
+            // Nothing here yet, though there may be (an encrypted chat
+            // whose backup gave nothing to show so far): a key asks again.
+            let chat = open.chat_id;
+            if open.messages.is_empty() && self.reads_backup(chat) {
+                self.load_older_messages();
+            }
             return;
         };
         let len = open.messages.len();
@@ -5998,6 +6348,7 @@ mod tests {
             chat_id: 900,
             page: Page::Latest,
             messages: Some(vec![hello]),
+            has_more: false,
         });
         assert!(app.watching(900), "on screen, as any chat");
         app.mark_seen();
@@ -10005,5 +10356,858 @@ mod tests {
         assert_eq!(app.comments.as_ref().unwrap().selected, last, "not yet");
         press(&mut app, KeyCode::Char('g'), none);
         assert_eq!(app.comments.as_ref().unwrap().selected, 0);
+    }
+
+    /// The helper says what it knows of Messenger's encrypted backup.
+    fn backup(app: &mut App, state: BackupState, attempts_left: Option<u32>) {
+        app.on_meta(MetaEvent::EncryptedHistory {
+            network: Network::Messenger,
+            state,
+            attempts_left,
+        });
+    }
+
+    /// The helper's answer to the PIN sent.
+    fn restored(app: &mut App, result: Result<(), (&str, &str)>) {
+        app.on_meta(MetaEvent::Restored {
+            network: Network::Messenger,
+            attempt: app.restoring.map_or(0, |(_, attempt)| attempt),
+            result: result.map_err(|(code, message)| Failure {
+                code: code.into(),
+                message: message.into(),
+            }),
+        });
+    }
+
+    /// Types `keys` one at a time.
+    fn type_keys(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            press(app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+    }
+
+    /// `:restore` with Messenger's backup locked: the popup.
+    fn pin_popup(tag: &str) -> App {
+        let mut app = test_app(tag);
+        backup(&mut app, BackupState::Locked, None);
+        command(&mut app, "restore");
+        assert!(app.pin.is_some(), "{:?}", app.status);
+        // What the locked backup's news said; the tests look at what follows.
+        app.toast = None;
+        app
+    }
+
+    #[test]
+    fn restore_asks_for_the_pin_only_while_messenger_has_a_locked_backup() {
+        let mut app = test_app("restore-states");
+        command(&mut app, "restore");
+        assert!(app.pin.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Messenger's encrypted chats aren't connected yet.")
+        );
+        backup(&mut app, BackupState::NoBackup, None);
+        command(&mut app, "restore");
+        assert!(app.pin.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Messenger has no PIN backup for this account.")
+        );
+        backup(&mut app, BackupState::Restored, None);
+        command(&mut app, "restore");
+        assert!(app.pin.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Messenger's encrypted history is already restored.")
+        );
+        backup(&mut app, BackupState::Locked, Some(4));
+        app.accounts.get_mut(&Network::Messenger).unwrap().state = AccountState::Connecting;
+        command(&mut app, "restore");
+        assert!(app.pin.is_none(), "not while Messenger isn't ready");
+        app.accounts.get_mut(&Network::Messenger).unwrap().state = AccountState::Ready;
+        command(&mut app, "restore");
+        assert!(app.pin.is_some());
+        assert!(
+            sent_with(&app, "restore_history").is_empty(),
+            "nothing goes by itself"
+        );
+        assert!(screen(&mut app).join("\n").contains("4 more tries"));
+    }
+
+    #[test]
+    fn the_pin_popup_takes_six_digits_and_sends_them_once_on_enter() {
+        let mut app = pin_popup("pin-enter");
+        type_keys(&mut app, "12a3q45");
+        assert_eq!(app.pin.as_ref().unwrap().len(), 5, "only digits");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(sent_with(&app, "restore_history").is_empty(), "five digits");
+        type_keys(&mut app, "67");
+        assert_eq!(app.pin.as_ref().unwrap().len(), 6, "no seventh");
+        assert!(
+            !screen(&mut app).join("\n").contains("123456"),
+            "never the digits"
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let sent = sent_with(&app, "restore_history");
+        assert_eq!(sent.len(), 1, "once: {sent:?}");
+        assert_eq!(
+            sent[0],
+            serde_json::json!({"network": "messenger", "pin": "123456"})
+        );
+        let pin = app.pin.as_ref().unwrap();
+        assert!(pin.sending && pin.len() == 0, "{pin:?}");
+        assert!(screen(&mut app).join("\n").contains("Checking…"));
+        assert!(
+            app.status.is_none() && app.toast.is_none(),
+            "nothing about it outside the popup"
+        );
+    }
+
+    #[test]
+    fn backspace_and_ctrl_u_take_digits_back() {
+        let mut app = pin_popup("pin-backspace");
+        type_keys(&mut app, "1234");
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(app.pin.as_ref().unwrap().len(), 3);
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(app.pin.as_ref().unwrap().len(), 0);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.pin.is_none());
+    }
+
+    #[test]
+    fn a_wrong_pin_leaves_the_popup_up_and_empty_with_the_tries_left() {
+        let mut app = pin_popup("pin-wrong");
+        type_keys(&mut app, "111111");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        restored(
+            &mut app,
+            Err(("wrong_pin", "That PIN isn't right: 3 tries left.")),
+        );
+        let pin = app.pin.as_ref().expect("still up");
+        assert!(!pin.sending && pin.len() == 0 && !pin.locked, "{pin:?}");
+        assert!(screen(&mut app).join("\n").contains("3 tries left"));
+        type_keys(&mut app, "222222");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let sent = sent_with(&app, "restore_history");
+        assert_eq!(sent.len(), 2, "the user's own second try");
+        assert_eq!(sent[1]["pin"], "222222");
+    }
+
+    #[test]
+    fn with_no_tries_left_the_popup_takes_nothing_more() {
+        let mut app = pin_popup("pin-locked");
+        type_keys(&mut app, "111111");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        restored(
+            &mut app,
+            Err((
+                "pin_locked",
+                "No tries are left: Messenger has locked the backup.",
+            )),
+        );
+        assert!(app.pin.as_ref().unwrap().locked);
+        type_keys(&mut app, "123456");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sent_with(&app, "restore_history").len(), 1);
+        assert!(screen(&mut app).join("\n").contains("No tries are left"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.pin.is_none());
+
+        // Told there are none left, `:restore` opens it locked from the start.
+        backup(&mut app, BackupState::Locked, Some(0));
+        command(&mut app, "restore");
+        assert!(app.pin.as_ref().unwrap().locked);
+    }
+
+    #[test]
+    fn the_backup_opening_closes_the_popup_and_says_so() {
+        let mut app = pin_popup("pin-ok");
+        type_keys(&mut app, "123456");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        backup(&mut app, BackupState::Restored, None);
+        restored(&mut app, Ok(()));
+        assert!(app.pin.is_none());
+        assert_eq!(
+            app.toast.as_ref().unwrap().title,
+            "Encrypted history restored"
+        );
+    }
+
+    #[test]
+    fn an_answer_after_the_popup_was_closed_still_shows() {
+        let mut app = pin_popup("pin-closed");
+        type_keys(&mut app, "123456");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.pin.is_none());
+        restored(&mut app, Err(("network", "Can't reach Messenger.")));
+        let toast = app.toast.as_ref().unwrap();
+        assert_eq!(toast.title, "Encrypted history not restored");
+        assert_eq!(toast.detail, "Can't reach Messenger.");
+        assert!(app.pin.is_none(), "it doesn't open again");
+    }
+
+    #[test]
+    fn a_paste_into_the_pin_popup_takes_only_a_pin() {
+        let mut app = pin_popup("pin-paste");
+        app.on_terminal_event(Event::Paste("hello there".into()));
+        assert_eq!(app.pin.as_ref().unwrap().len(), 0);
+        app.on_terminal_event(Event::Paste(" 654321\n".into()));
+        assert_eq!(app.pin.as_ref().unwrap().len(), 6);
+        assert!(app.composer.is_empty(), "none of it went to the chat");
+        assert!(app.open.as_ref().unwrap().attachments.is_empty());
+    }
+
+    #[test]
+    fn nothing_is_marked_read_under_the_pin_popup() {
+        let mut app = pin_popup("pin-read");
+        app.focus = Focus::Messages;
+        app.on_meta(MetaEvent::Message(Box::new(incoming(&app, 1 << 60, "hi"))));
+        app.mark_seen();
+        assert!(
+            sent_with(&app, "mark_read").is_empty(),
+            "the popup covers it"
+        );
+        assert!(app.popup_over_chat() && app.busy());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.mark_seen();
+        assert_eq!(sent_with(&app, "mark_read").len(), 1, "once it's gone");
+    }
+
+    #[test]
+    fn a_locked_backup_is_mentioned_once_a_run_and_the_popup_never_opens_by_itself() {
+        let mut app = test_app("pin-told");
+        backup(&mut app, BackupState::Locked, None);
+        let toast = app.toast.take().expect("said");
+        assert!(toast.detail.contains(":restore"), "{}", toast.detail);
+        assert!(app.pin.is_none());
+        backup(&mut app, BackupState::NoBackup, None);
+        backup(&mut app, BackupState::Locked, Some(3));
+        assert!(app.toast.is_none(), "once a run");
+        assert!(app.pin.is_none());
+    }
+
+    #[test]
+    fn logging_out_of_messenger_forgets_its_backup_and_closes_the_popup() {
+        let mut app = pin_popup("pin-logout");
+        app.on_meta(MetaEvent::Account {
+            network: Network::Messenger,
+            state: AccountState::LoggedOut,
+            user_id: None,
+            name: None,
+            error: None,
+        });
+        assert!(app.pin.is_none());
+        assert!(!app.backups.contains_key(&Network::Messenger));
+    }
+
+    #[test]
+    fn restoring_lets_an_encrypted_chat_that_showed_all_it_had_go_further_back() {
+        let mut app = test_app("pin-reopen");
+        let encrypted = 104;
+        assert!(app.chats.is_encrypted(encrypted));
+        assert_eq!(app.chats.network(encrypted), Some(Network::Messenger));
+
+        // A chat that isn't encrypted is left as it was.
+        app.open.as_mut().unwrap().all_loaded = true;
+        backup(&mut app, BackupState::Restored, None);
+        assert!(app.open.as_ref().unwrap().all_loaded);
+        assert!(sent_with(&app, "history").is_empty());
+
+        backup(&mut app, BackupState::Locked, None);
+        let mut open = OpenChat::new(encrypted);
+        open.all_loaded = true;
+        app.open = Some(open);
+        backup(&mut app, BackupState::Restored, None);
+        assert!(!app.open.as_ref().unwrap().all_loaded);
+        let asked = sent_with(&app, "history");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["chat_id"], encrypted);
+
+        // Said again, it changes nothing.
+        backup(&mut app, BackupState::Restored, None);
+        assert_eq!(sent_with(&app, "history").len(), 1);
+    }
+
+    #[test]
+    fn a_backup_that_closes_again_says_so() {
+        let mut app = test_app("pin-closed-again");
+        backup(&mut app, BackupState::Locked, None);
+        app.toast = None;
+        backup(&mut app, BackupState::Restored, None);
+        // A new encrypted-chat device: the PIN is needed again.
+        backup(&mut app, BackupState::Locked, None);
+        let toast = app.toast.as_ref().expect("nothing said");
+        assert!(toast.detail.contains(":restore"), "{}", toast.detail);
+    }
+
+    #[test]
+    fn the_pin_popup_locks_when_no_tries_are_left() {
+        let mut app = pin_popup("pin-locked-under");
+        type_keys(&mut app, "12");
+        backup(&mut app, BackupState::Locked, Some(0));
+        let pin = app.pin.as_ref().unwrap();
+        assert!(pin.locked && pin.len() == 0, "still taking a PIN");
+        type_keys(&mut app, "123456");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(sent_with(&app, "restore_history").is_empty());
+    }
+
+    #[test]
+    fn a_locked_pin_popup_takes_the_pin_again_once_there_are_tries() {
+        let mut app = pin_popup("pin-unlocked");
+        backup(&mut app, BackupState::Locked, Some(0));
+        assert!(app.pin.as_ref().unwrap().locked);
+        // The PIN was reset in Messenger's app: the count is Messenger's
+        // to say again.
+        backup(&mut app, BackupState::Locked, None);
+        let pin = app.pin.as_ref().unwrap();
+        assert!(!pin.locked && pin.error.is_none(), "still refuses digits");
+    }
+
+    #[test]
+    fn the_backups_news_as_a_pin_is_checked_isnt_a_toast_of_its_own() {
+        let mut app = test_app("pin-one-toast");
+        backup(&mut app, BackupState::Unknown, None);
+        command(&mut app, "restore");
+        type_keys(&mut app, "111111");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.toast = None;
+        // The helper's word on the tries left comes before its answer.
+        backup(&mut app, BackupState::Locked, Some(4));
+        assert!(app.toast.is_none(), "a toast before the answer's");
+    }
+
+    #[test]
+    fn a_clipboard_read_ending_under_the_pin_popup_goes_nowhere() {
+        let mut app = pin_popup("pin-late-paste");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().expect("a chat is open").chat_id;
+        app.on_pasted(Pasted {
+            chat_id,
+            content: Ok(Paste::Text("123456".into())),
+        });
+        assert!(app.composer.is_empty(), "went into the composer under it");
+        assert!(app.focus == Focus::Messages);
+        assert!(app.status.is_some());
+    }
+
+    #[test]
+    fn ctrl_c_closes_the_pin_popup_instead_of_quitting() {
+        let mut app = pin_popup("pin-ctrl-c");
+        type_keys(&mut app, "123456");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.pin.is_none(), "the popup stayed");
+        assert!(app.quit_deadline.is_none() && !app.exit, "tuimeta quit");
+    }
+
+    #[test]
+    fn a_no_backup_answer_closes_the_pin_popup() {
+        let mut app = pin_popup("pin-not-found");
+        type_keys(&mut app, "123456");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        restored(
+            &mut app,
+            Err(("not_found", "Messenger has no PIN backup for this account.")),
+        );
+        assert!(app.pin.is_none(), "the popup still takes PINs");
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("no PIN backup")
+        );
+    }
+
+    #[test]
+    fn the_pin_popup_closes_when_theres_no_backup_to_take_it() {
+        let mut app = pin_popup("pin-gone");
+        backup(&mut app, BackupState::NoBackup, None);
+        assert!(app.pin.is_none());
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("no PIN backup")
+        );
+        let mut app = pin_popup("pin-opened");
+        backup(&mut app, BackupState::Restored, None);
+        assert!(app.pin.is_none());
+    }
+
+    #[test]
+    fn a_paste_under_a_confirmation_doesnt_reach_the_pin_popup() {
+        let mut app = pin_popup("pin-paste-confirm");
+        app.focus = Focus::Input; // the composer is behind both
+        app.confirm = Some(Confirm::new(
+            "Log out of Instagram?",
+            vec![],
+            Confirmed::Logout(Network::Instagram),
+        ));
+        app.on_terminal_event(Event::Paste("123456".into()));
+        assert_eq!(app.pin.as_ref().unwrap().len(), 0);
+        assert!(app.composer.is_empty(), "nor into the chat behind both");
+        assert!(app.open.as_ref().unwrap().attachments.is_empty());
+    }
+
+    #[test]
+    fn history_landing_in_the_loaded_stretch_doesnt_glow() {
+        let mut app = test_app("glow-history");
+        app.settings.animations = true;
+        app.focus = Focus::Messages;
+        app.terminal_focused = true;
+        // An encrypted chat reading Messenger's backup.
+        let chat = 104;
+        app.backups.insert(
+            Network::Messenger,
+            Backup {
+                state: BackupState::Restored,
+                attempts_left: None,
+            },
+        );
+        app.open = Some(OpenChat::new(chat));
+        // A loaded stretch both land inside.
+        for id in [30 << 30, 50 << 30] {
+            let msg = incoming(&app, id, "loaded");
+            app.open.as_mut().unwrap().upsert(&msg);
+        }
+        // The backup's, filling a gap: dated after the account came in (a
+        // login again since), but history all the same.
+        app.notify_since = unix_now() - 3600;
+        let mut old = incoming(&app, 40 << 30, "from the backup");
+        old.history = true;
+        app.on_meta(MetaEvent::Message(Box::new(old.clone())));
+        let glowing = app.motion.glowing(chat, Instant::now());
+        assert!(
+            !glowing.iter().any(|(id, _)| *id == old.id),
+            "a message from the backup isn't new"
+        );
+        // One that came late live still glows.
+        let late = incoming(&app, 45 << 30, "crossed yours");
+        app.on_meta(MetaEvent::Message(Box::new(late.clone())));
+        let glowing = app.motion.glowing(chat, Instant::now());
+        assert!(glowing.iter().any(|(id, _)| *id == late.id), "{glowing:?}");
+    }
+
+    #[test]
+    fn history_from_the_backup_is_never_notified() {
+        let mut app = test_app("notify-history");
+        app.notify_with = Notifications::Bell;
+        app.notify_since = unix_now() - 3600;
+        let chat = 104;
+        let mut msg = incoming(&app, 1 << 50, "from the gap");
+        msg.chat_id = chat;
+        msg.history = true;
+        app.on_meta(MetaEvent::Message(Box::new(msg.clone())));
+        assert!(!app.notified.contains_key(&chat), "notified of history");
+        msg.history = false;
+        msg.id += 1;
+        app.on_meta(MetaEvent::Message(Box::new(msg)));
+        assert!(app.notified.contains_key(&chat), "a new one is");
+    }
+
+    #[test]
+    fn a_message_that_comes_late_still_glows() {
+        let mut app = test_app("glow-late");
+        app.settings.animations = true;
+        app.focus = Focus::Messages;
+        app.terminal_focused = true;
+        app.open.as_mut().unwrap().selected = None;
+        let chat = app.open.as_ref().unwrap().chat_id;
+        let newest = app.open.as_ref().unwrap().newest_id().unwrap();
+        app.notify_since = unix_now() - 60;
+        // Sent a moment before yours, it arrives after: it slots in below.
+        let open = app.open.as_ref().unwrap();
+        let id = (1..1000)
+            .map(|i| newest - i)
+            .find(|id| !open.messages.contains_key(id))
+            .unwrap();
+        let late = incoming(&app, id, "crossed yours");
+        app.on_meta(MetaEvent::Message(Box::new(late.clone())));
+        let glowing = app.motion.glowing(chat, Instant::now());
+        assert!(glowing.iter().any(|(id, _)| *id == late.id), "{glowing:?}");
+    }
+
+    #[test]
+    fn an_empty_older_page_saying_theres_more_ends_the_chat_while_the_backup_is_shut() {
+        let mut app = test_app("history-more-locked");
+        let encrypted = 104;
+        backup(&mut app, BackupState::Locked, None);
+        let mut open = OpenChat::new(encrypted);
+        open.upsert(&incoming(&app, 5 << 8, "hi"));
+        app.open = Some(open);
+        app.load_older_messages();
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        app.on_meta(MetaEvent::History {
+            chat_id: encrypted,
+            page,
+            messages: Some(Vec::new()),
+            has_more: true,
+        });
+        assert!(
+            app.open.as_ref().unwrap().all_loaded,
+            "no backup to read: Facebook isn't asked again on every key"
+        );
+    }
+
+    #[test]
+    fn a_backup_with_no_tries_left_isnt_offered_to_restore() {
+        let mut app = test_app("pin-no-tries");
+        backup(&mut app, BackupState::Locked, Some(0));
+        let toast = app.toast.as_ref().unwrap();
+        assert!(!toast.detail.contains(":restore"), "{}", toast.detail);
+        assert!(toast.detail.contains("no PIN tries"), "{}", toast.detail);
+    }
+
+    #[test]
+    fn the_status_bar_offers_only_closing_while_a_pin_is_checked() {
+        let mut app = pin_popup("pin-checking");
+        type_keys(&mut app, "123456");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.pin.as_ref().unwrap().sending);
+        let rows = screen_of(&mut app, 160);
+        let bar = rows.last().unwrap();
+        assert!(!bar.contains("restore"), "{bar}");
+        assert!(bar.contains("Esc"), "{bar}");
+    }
+
+    #[test]
+    fn logging_in_as_another_account_forgets_the_last_ones_backup() {
+        let mut app = test_app("pin-relogin");
+        backup(&mut app, BackupState::Restored, None);
+        let me = crate::demo::ME;
+        app.on_meta(MetaEvent::Account {
+            network: Network::Messenger,
+            state: AccountState::Ready,
+            user_id: Some(me),
+            name: None,
+            error: None,
+        });
+        assert!(
+            app.backups.contains_key(&Network::Messenger),
+            "the same account"
+        );
+        app.on_meta(MetaEvent::Account {
+            network: Network::Messenger,
+            state: AccountState::Ready,
+            user_id: Some(me + 1),
+            name: None,
+            error: None,
+        });
+        assert!(!app.backups.contains_key(&Network::Messenger));
+        backup(&mut app, BackupState::Locked, None);
+        assert!(
+            app.toast.is_some(),
+            "the new account's locked backup is mentioned"
+        );
+    }
+
+    #[test]
+    fn an_older_page_saying_theres_more_ends_an_unencrypted_chat_all_the_same() {
+        let mut app = test_app("history-more-plain");
+        let plain = app
+            .open
+            .as_ref()
+            .map(|o| o.chat_id)
+            .filter(|&id| !app.chats.is_encrypted(id))
+            .unwrap();
+        app.open.as_mut().unwrap().loading = None;
+        app.open.as_mut().unwrap().all_loaded = false;
+        app.load_older_messages();
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        app.on_meta(MetaEvent::History {
+            chat_id: plain,
+            page,
+            messages: Some(Vec::new()),
+            has_more: true,
+        });
+        assert!(
+            app.open.as_ref().unwrap().all_loaded,
+            "no asking on every key"
+        );
+    }
+
+    #[test]
+    fn a_restore_asks_for_older_messages_once() {
+        let mut app = test_app("pin-reopen-once");
+        let encrypted = 104;
+        let mut open = OpenChat::new(encrypted);
+        open.upsert(&incoming(&app, 5 << 8, "hi"));
+        open.all_loaded = true;
+        app.open = Some(open);
+        app.restoring = Some((Network::Messenger, 1));
+        backup(&mut app, BackupState::Restored, None);
+        restored(&mut app, Ok(()));
+        assert_eq!(sent_with(&app, "history").len(), 1);
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        app.on_meta(MetaEvent::History {
+            chat_id: encrypted,
+            page,
+            messages: Some(Vec::new()),
+            has_more: false,
+        });
+        assert_eq!(sent_with(&app, "history").len(), 1, "not asked again");
+    }
+
+    #[test]
+    fn a_whatsapp_page_saying_theres_more_ends_the_chat_all_the_same() {
+        let mut app = test_app("history-more-wa");
+        let wa = app
+            .chats
+            .ids()
+            .iter()
+            .copied()
+            .find(|&id| app.chats.network(id) == Some(Network::WhatsApp))
+            .unwrap();
+        assert!(app.chats.is_encrypted(wa));
+        app.open = Some(OpenChat::new(wa));
+        app.load_older_messages();
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        app.on_meta(MetaEvent::History {
+            chat_id: wa,
+            page,
+            messages: Some(Vec::new()),
+            has_more: true,
+        });
+        assert!(
+            app.open.as_ref().unwrap().all_loaded,
+            "the phone isn't asked again on every key"
+        );
+    }
+
+    #[test]
+    fn an_empty_encrypted_chat_that_says_theres_more_asks_again_on_a_key() {
+        let mut app = test_app("history-empty-more");
+        let encrypted = 104;
+        app.backups.insert(
+            Network::Messenger,
+            Backup {
+                state: BackupState::Restored,
+                attempts_left: None,
+            },
+        );
+        app.open = Some(OpenChat::new(encrypted));
+        app.focus = Focus::Messages;
+        app.load_older_messages();
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        app.on_meta(MetaEvent::History {
+            chat_id: encrypted,
+            page,
+            messages: Some(Vec::new()),
+            has_more: true,
+        });
+        let asked = sent_with(&app, "history").len();
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(sent_with(&app, "history").len(), asked + 1);
+    }
+
+    #[test]
+    fn a_page_on_its_way_as_the_backup_opens_doesnt_end_the_chat() {
+        let mut app = test_app("pin-reopen-in-flight");
+        let encrypted = 104;
+        let mut open = OpenChat::new(encrypted);
+        let msg = incoming(&app, 5 << 8, "hi");
+        open.upsert(&msg);
+        app.open = Some(open);
+        app.load_older_messages();
+        let asked = sent_with(&app, "history").len();
+        backup(&mut app, BackupState::Restored, None);
+        assert_eq!(sent_with(&app, "history").len(), asked, "one is on its way");
+        // Its answer was made before the backup opened: nothing older.
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        app.on_meta(MetaEvent::History {
+            chat_id: encrypted,
+            page,
+            messages: Some(Vec::new()),
+            has_more: false,
+        });
+        assert!(!app.open.as_ref().unwrap().all_loaded);
+        assert_eq!(
+            sent_with(&app, "history").len(),
+            asked + 1,
+            "older messages are asked for again"
+        );
+    }
+
+    #[test]
+    fn an_empty_older_page_that_says_theres_more_isnt_the_chats_start() {
+        let mut app = test_app("history-more");
+        let encrypted = 104;
+        app.backups.insert(
+            Network::Messenger,
+            Backup {
+                state: BackupState::Restored,
+                attempts_left: None,
+            },
+        );
+        let mut open = OpenChat::new(encrypted);
+        open.upsert(&incoming(&app, 5 << 8, "hi"));
+        app.open = Some(open);
+        app.load_older_messages();
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        app.on_meta(MetaEvent::History {
+            chat_id: encrypted,
+            page,
+            messages: Some(Vec::new()),
+            has_more: true,
+        });
+        assert!(
+            !app.open.as_ref().unwrap().all_loaded,
+            "the next scroll up asks again"
+        );
+        app.load_older_messages();
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        app.on_meta(MetaEvent::History {
+            chat_id: encrypted,
+            page,
+            messages: Some(Vec::new()),
+            has_more: false,
+        });
+        assert!(app.open.as_ref().unwrap().all_loaded, "now it's the start");
+    }
+
+    #[test]
+    fn a_short_page_on_its_way_as_the_backup_opens_still_tops_up() {
+        let mut app = test_app("pin-reopen-top-up");
+        let encrypted = 104;
+        let mut open = OpenChat::new(encrypted);
+        open.upsert(&incoming(&app, 50 << 8, "hi"));
+        app.open = Some(open);
+        app.load_older_messages();
+        backup(&mut app, BackupState::Restored, None);
+        let asked = sent_with(&app, "history").len();
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        let older: Vec<_> = (1..4).map(|i| incoming(&app, i << 8, "older")).collect();
+        app.on_meta(MetaEvent::History {
+            chat_id: encrypted,
+            page,
+            messages: Some(older),
+            has_more: true,
+        });
+        assert_eq!(
+            sent_with(&app, "history").len(),
+            asked + 1,
+            "too few to fill the view: more are asked for"
+        );
+    }
+
+    #[test]
+    fn restoring_asks_nothing_at_once_of_a_long_chat_followed_at_its_newest() {
+        let mut app = test_app("pin-reopen-newest");
+        let encrypted = 104;
+        app.open = Some(OpenChat::new(encrypted));
+        for id in 1..=(MIN_LOADED as i64 + 5) {
+            let msg = incoming(&app, id << 8, "hi");
+            app.open.as_mut().unwrap().upsert(&msg);
+        }
+        let open = app.open.as_mut().unwrap();
+        open.all_loaded = true;
+        assert!(open.selected.is_none(), "following the newest");
+        backup(&mut app, BackupState::Restored, None);
+        assert!(!app.open.as_ref().unwrap().all_loaded, "it can go back now");
+        assert!(
+            sent_with(&app, "history").is_empty(),
+            "but nothing's asked until the view nears the top"
+        );
+    }
+
+    #[test]
+    fn a_backup_messenger_couldnt_be_asked_about_still_takes_the_pin() {
+        let mut app = test_app("restore-unknown");
+        backup(&mut app, BackupState::Unknown, None);
+        assert!(app.toast.is_none(), "nothing to tell yet");
+        command(&mut app, "restore");
+        assert!(app.pin.is_some(), "{:?}", app.status);
+    }
+
+    #[test]
+    fn a_pin_still_being_checked_holds_a_popup_opened_again_until_its_answer() {
+        let mut app = pin_popup("pin-in-flight");
+        type_keys(&mut app, "123456");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        command(&mut app, "restore");
+        assert!(app.pin.as_ref().unwrap().sending, "still checking");
+        type_keys(&mut app, "654321");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            sent_with(&app, "restore_history").len(),
+            1,
+            "nothing more goes while one is checked"
+        );
+        restored(
+            &mut app,
+            Err(("wrong_pin", "That isn't the PIN: 4 tries left.")),
+        );
+        let pin = app.pin.as_ref().unwrap();
+        assert!(!pin.sending && pin.error.as_deref() == Some("That isn't the PIN: 4 tries left."));
+        type_keys(&mut app, "654321");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sent_with(&app, "restore_history").len(), 2);
+    }
+
+    #[test]
+    fn an_answer_to_a_pin_sent_before_a_logout_never_lands_on_a_later_one() {
+        let mut app = pin_popup("pin-late");
+        type_keys(&mut app, "111111");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let first = app.restoring.unwrap().1;
+        app.forget_network(Network::Messenger);
+        backup(&mut app, BackupState::Locked, None);
+        command(&mut app, "restore");
+        type_keys(&mut app, "222222");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.on_meta(MetaEvent::Restored {
+            network: Network::Messenger,
+            attempt: first,
+            result: Err(Failure {
+                code: "wrong_pin".into(),
+                message: "That isn't the PIN: 4 tries left.".into(),
+            }),
+        });
+        let pin = app.pin.as_ref().unwrap();
+        assert!(pin.sending && pin.error.is_none(), "{pin:?}");
+    }
+
+    #[test]
+    fn another_accounts_locked_backup_is_mentioned_after_a_logout() {
+        let mut app = test_app("pin-told-again");
+        backup(&mut app, BackupState::Locked, None);
+        assert!(app.toast.is_some());
+        app.toast = None;
+        app.forget_network(Network::Messenger);
+        backup(&mut app, BackupState::Locked, None);
+        assert!(app.toast.is_some(), "the next account's wasn't mentioned");
+    }
+
+    #[test]
+    fn the_pin_popup_goes_when_the_login_screen_takes_over() {
+        let mut app = pin_popup("pin-login");
+        let account = app.accounts[&Network::Messenger].clone();
+        for network in Network::ALL {
+            app.accounts.insert(
+                network,
+                Account {
+                    state: AccountState::Error,
+                    ..account.clone()
+                },
+            );
+        }
+        app.follow_accounts();
+        assert!(matches!(app.screen, Screen::Login(_)));
+        assert!(app.pin.is_none());
+    }
+
+    #[test]
+    fn the_backup_isnt_mentioned_over_the_popup() {
+        let mut app = test_app("pin-no-toast");
+        backup(&mut app, BackupState::Unknown, None);
+        command(&mut app, "restore");
+        backup(&mut app, BackupState::Locked, Some(4));
+        assert!(app.toast.is_none());
     }
 }

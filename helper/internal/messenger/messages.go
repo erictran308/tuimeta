@@ -3,10 +3,13 @@
 package messenger
 
 import (
+	"context"
 	"slices"
+	"time"
 	"unicode/utf8"
 
 	"github.com/erictran308/tuimeta/helper/internal/backend"
+	"github.com/erictran308/tuimeta/helper/internal/hlog"
 	"github.com/erictran308/tuimeta/helper/internal/metatext"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
 )
@@ -63,6 +66,7 @@ func (m *Messenger) render(c *chat, msg *message) []proto.Message {
 		Service:     msg.service,
 		LinkPreview: msg.preview,
 		Unsupported: msg.unsupported,
+		History:     msg.fromBackup,
 	}
 	if msg.service != "" {
 		base.Text, base.Entities = "", nil
@@ -157,6 +161,24 @@ func (m *Messenger) changed(c *chat, msg *message) {
 	if last, ok := c.log.Newest(); ok && slices.Contains(msg.ids, last.ID) {
 		m.touch(c)
 	}
+}
+
+// takenBack removes an encrypted message its sender took back, and keeps that
+// it went, so the backup, which may file it apart from its unsend, doesn't
+// bring it back (a disappearing one's own time keeps it out); m.mu is held.
+func (m *Messenger) takenBack(c *chat, netID string) {
+	if c.markGone(netID) && m.store != nil {
+		// Written as the unsend's removal from the store is (receiveWA),
+		// under the lock: one written apart could be lost to a quit. It's
+		// ids only, never sealed, so it's written without a key too, as
+		// read points are.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := m.store.addGone(ctx, c.netID(), netID, m.now().UnixMilli()); err != nil {
+			hlog.Error("messenger: can't keep that a message went", hlog.Kind(err))
+		}
+		cancel()
+	}
+	m.deleted(c, netID)
 }
 
 // deleted reports a message gone (unsent); m.mu is held.

@@ -18,6 +18,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	"go.mau.fi/whatsmeow/proto/waWa6"
 	waTypes "go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/util/keys"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
@@ -161,6 +162,9 @@ type e2eeAPI interface {
 	Upload(ctx context.Context, data []byte, mediaType whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
 	GetGroupInfo(ctx context.Context, jid waTypes.JID) (*waTypes.GroupInfo, error)
 	OwnJID() waTypes.JID
+	// IdentityKey is the device's identity key, which the encrypted backup
+	// is told this device by (nil without a device store).
+	IdentityKey() *keys.KeyPair
 	Disconnect()
 }
 
@@ -212,6 +216,13 @@ func (c *e2eeConn) OwnJID() waTypes.JID {
 		return waTypes.EmptyJID
 	}
 	return *c.cli.Store.ID
+}
+
+func (c *e2eeConn) IdentityKey() *keys.KeyPair {
+	if c.cli.Store == nil {
+		return nil
+	}
+	return c.cli.Store.IdentityKey
 }
 
 func (c *e2eeConn) Disconnect() { c.cli.Disconnect() }

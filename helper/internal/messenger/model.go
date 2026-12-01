@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	waTypes "go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 
@@ -39,6 +40,16 @@ type chat struct {
 	fbKey int64 // the Facebook thread key, when it differs from key
 	kind  proto.ChatKind
 	ttype table.ThreadType
+	// gone are the encrypted messages unsent (or expired) while here, so the
+	// backup, which may file a message apart from its unsend, doesn't bring
+	// them back: the newest maxGone, in the order they went (goneOrder),
+	// kept in the store too (tuimeta_e2ee_gone).
+	gone      map[string]bool
+	goneOrder []string
+	// given is the oldest message a history answer gave the app, 0 before
+	// one did: a page of the backup landing above it comes as late messages
+	// (applyBackupPage), anything below in the answers asked for.
+	given int64
 
 	name      string // a group's own name
 	picture   string // a group's picture URL
@@ -67,6 +78,22 @@ type chat struct {
 	unread     int   // others' messages after readUpTo
 	known      bool  // the server described it (not just a message seen)
 	fbHistory  bool  // Messenger may have older (unencrypted) messages
+	// Reading the encrypted backup (backup.go): whether it may have more of
+	// the chat, for the backup counted by backupGen; what's still to read,
+	// gaps in what this device has first (backupSpans); whether any of its
+	// messages came from it; and its pages that failed in a row.
+	backupMore     bool
+	backupGen      int
+	backupSpans    []backupSpan
+	anyBackup      bool
+	backupFailures int
+	// held are changes (unsends, edits, reactions) the backup filed as
+	// messages of their own, of messages on older pages not read yet, by
+	// the message they change: the newest maxHeld, in the order they came
+	// (heldOrder). They're the backup's again each time it's read, so
+	// nothing of them is kept.
+	held      map[string][]*events.FBMessage
+	heldOrder []string
 	// timer is the encrypted chat's disappearing-messages timer in seconds
 	// (0: off), as set at timerAt (unix seconds); what you send carries it.
 	timer, timerAt int64
@@ -76,6 +103,71 @@ type chat struct {
 	// waIDs finds the encrypted messages by their own ids, which are all a
 	// receipt names; several senders may have used one id.
 	waIDs map[string][]string
+}
+
+// kindUnknown reports whether c is an encrypted chat nothing has said the
+// kind of yet (a mapping row alone, hybridType): one person's or a group's,
+// its address would be a guess, so it isn't listed and nothing goes to it
+// until a typed row, Facebook's own row or a message says.
+func (c *chat) kindUnknown() bool { return c.encrypted && c.ttype == table.UNKNOWN_THREAD_TYPE }
+
+// maxGone bounds a chat's gone: past it, the oldest go first.
+const maxGone = 512
+
+// maxHeld bounds the messages a chat's held changes are of; past it, the
+// first held go first.
+const maxHeld = 256
+
+// maxHeldEach bounds the changes held of one message: the newest stay, as
+// they say how it ends up.
+const maxHeldEach = 32
+
+// hold keeps evt, a change of the message target, until that message is
+// read from the backup.
+func (c *chat) hold(target string, evt *events.FBMessage) {
+	if c.held == nil {
+		c.held = map[string][]*events.FBMessage{}
+	}
+	if _, ok := c.held[target]; !ok {
+		c.heldOrder = append(c.heldOrder, target)
+		if len(c.heldOrder) > maxHeld {
+			delete(c.held, c.heldOrder[0])
+			c.heldOrder = c.heldOrder[1:]
+		}
+	}
+	list := append(c.held[target], evt)
+	c.held[target] = list[max(0, len(list)-maxHeldEach):]
+}
+
+// takeHeld is what's held of the message target, which no longer is.
+func (c *chat) takeHeld(target string) []*events.FBMessage {
+	list, ok := c.held[target]
+	if !ok {
+		return nil
+	}
+	delete(c.held, target)
+	c.heldOrder = slices.DeleteFunc(c.heldOrder, func(s string) bool { return s == target })
+	return list
+}
+
+// dropHeld forgets what's held: the backup's pages are read anew.
+func (c *chat) dropHeld() { c.held, c.heldOrder = nil, nil }
+
+// markGone records netID as gone, and reports whether it's new.
+func (c *chat) markGone(netID string) bool {
+	if c.gone[netID] {
+		return false
+	}
+	if c.gone == nil {
+		c.gone = map[string]bool{}
+	}
+	c.gone[netID] = true
+	c.goneOrder = append(c.goneOrder, netID)
+	if len(c.goneOrder) > maxGone {
+		delete(c.gone, c.goneOrder[0])
+		c.goneOrder = c.goneOrder[1:]
+	}
+	return true
 }
 
 func newChat(key int64) *chat {
@@ -143,6 +235,9 @@ func (p *person) netID() string { return strconv.FormatInt(p.fbid, 10) }
 
 // message is one network message, however many parts it's shown as.
 type message struct {
+	// fromBackup: it came from the encrypted backup, so it's history, read
+	// elsewhere before this device saw it: never unread, never receipted.
+	fromBackup  bool
 	netID       string
 	ms          int64
 	sender      int64

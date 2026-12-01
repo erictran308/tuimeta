@@ -13,6 +13,7 @@ import (
 	"github.com/erictran308/tuimeta/helper/internal/cookies"
 	"github.com/erictran308/tuimeta/helper/internal/history"
 	"github.com/erictran308/tuimeta/helper/internal/ids"
+	"github.com/erictran308/tuimeta/helper/internal/keychain"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
 	"github.com/erictran308/tuimeta/helper/internal/session"
 )
@@ -152,6 +153,10 @@ type Deps struct {
 	Outbox    *Outbox       // messages being sent
 	Session   *session.Store
 	Downloads Downloads // what's been downloaded (nil in tests that don't care)
+	// Keychain keeps the keys a backend encrypts what it stores with: the
+	// system's (macOS's Keychain), or nil where there's none, and in tests
+	// and --fake.
+	Keychain keychain.Keychain
 }
 
 // Downloads is what a backend may do with downloaded files: delete one

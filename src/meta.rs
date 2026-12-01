@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 use crate::config;
 
 /// The protocol version this build speaks; the helper says its own first.
-const PROTOCOL_VERSION: u32 = 10;
+const PROTOCOL_VERSION: u32 = 11;
 /// How long the helper may take to say hello before it counts as broken.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest line read from the helper, twice what it writes at most. A
@@ -48,6 +48,12 @@ impl Network {
         Network::WhatsApp,
         Network::Threads,
     ];
+
+    /// Whether the network keeps its encrypted chats' older history in a
+    /// backup the PIN opens (`restore_history`), read a page at a time.
+    pub fn has_backup(self) -> bool {
+        self == Network::Messenger
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -109,6 +115,42 @@ pub enum ChatKind {
     Group,
     #[serde(other)]
     Other,
+}
+
+/// Whether a network's encrypted backup is open to tuimeta: Messenger's,
+/// the encrypted chats' older messages, locked with a 6-digit PIN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupState {
+    /// There's one tuimeta can't read yet: the PIN opens it.
+    Locked,
+    /// It's open: an encrypted chat's history goes back through it.
+    Restored,
+    /// Messenger couldn't be asked: the PIN may still open one (the helper
+    /// asks for itself).
+    Unknown,
+    /// The account has none (and anything a newer helper may say that this
+    /// build doesn't know).
+    #[serde(other)]
+    NoBackup,
+}
+
+/// A request the helper refused: its error code (empty when it never got
+/// to the helper) and the sentence to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub code: String,
+    pub message: String,
+}
+
+impl Failure {
+    /// A failure of tuimeta's own, with no code: the helper never answered.
+    fn here(message: &str) -> Self {
+        Self {
+            code: String::new(),
+            message: message.into(),
+        }
+    }
 }
 
 /// A picture the helper can download: its file and size.
@@ -331,6 +373,10 @@ pub struct Message {
     pub link_preview: Option<LinkPreview>,
     #[serde(default)]
     pub unsupported: Option<String>,
+    /// Read from an encrypted backup: history, whatever its date, not a
+    /// message that just arrived.
+    #[serde(default)]
+    pub history: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -547,6 +593,8 @@ pub enum MetaEvent {
         chat_id: i64,
         page: Page,
         messages: Option<Vec<Message>>,
+        /// The helper says there's more past the page's far end.
+        has_more: bool,
     },
     /// The message `message_id` replies to; `None` if it couldn't be had.
     Replied {
@@ -612,12 +660,31 @@ pub enum MetaEvent {
         load: u64,
         post: Result<Box<FeedPost>, String>,
     },
+    /// Whether the network's encrypted backup is open to tuimeta, and how
+    /// many wrong PINs it still allows, when it said.
+    EncryptedHistory {
+        network: Network,
+        state: BackupState,
+        attempts_left: Option<u32>,
+    },
+    /// The answer to a PIN sent with `restore_history`, for its `attempt`:
+    /// `Err` with the helper's code, which tells a wrong PIN from a locked
+    /// backup.
+    Restored {
+        network: Network,
+        attempt: u64,
+        result: Result<(), Failure>,
+    },
     /// The helper stopped or broke the protocol; nothing more will come.
     Gone(String),
 }
 
-/// What the helper answered to one request.
+/// What the helper answered to one request, as the request's own code reads
+/// it: what went wrong is the sentence to show.
 type Answer = Result<Value, String>;
+
+/// What the helper answered to one request, with its error code.
+type Reply = Result<Value, Failure>;
 
 /// A handle on the helper. Cheap to clone; every clone talks to the same
 /// process.
@@ -631,7 +698,7 @@ struct Inner {
     /// Lines for the helper's stdin; `None` closes it. `None` itself when
     /// there's no helper (`--demo`, tests).
     out: Option<UnboundedSender<Option<String>>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     tx: UnboundedSender<MetaEvent>,
     /// Files asked for quietly (chat photos), whose failures aren't shown.
     quiet: Mutex<HashSet<i32>>,
@@ -729,7 +796,7 @@ impl Meta {
         &self,
         method: &str,
         params: Value,
-    ) -> (u64, impl Future<Output = Answer> + Send + 'static) {
+    ) -> (u64, impl Future<Output = Reply> + Send + 'static) {
         #[cfg(test)]
         self.inner
             .sent
@@ -738,21 +805,33 @@ impl Meta {
             .push((method.to_string(), params.clone()));
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (answer_tx, answer_rx) = oneshot::channel();
+        let mut params = params;
         let sent = match &self.inner.out {
             Some(out) => {
                 self.inner.pending.lock().unwrap().insert(id, answer_tx);
-                let line = json!({"id": id, "method": method, "params": params}).to_string();
-                out.send(Some(line)).is_ok()
+                match out.send(Some(request_line(id, method, &params))) {
+                    Ok(()) => true,
+                    // The writer is gone: the line never goes out, and isn't
+                    // left behind unwiped either.
+                    Err(tokio::sync::mpsc::error::SendError(line)) => {
+                        discard(line);
+                        self.inner.pending.lock().unwrap().remove(&id);
+                        false
+                    }
+                }
             }
             None => false,
         };
+        // What was asked (a PIN, a message) isn't left in memory once it's
+        // in the line, which is overwritten in turn once it's written.
+        wipe(&mut params);
         let answer = async move {
             if !sent {
-                return Err("tuimeta-helper isn't running".into());
+                return Err(Failure::here("tuimeta-helper isn't running"));
             }
             answer_rx
                 .await
-                .unwrap_or_else(|_| Err("tuimeta-helper stopped".into()))
+                .unwrap_or_else(|_| Err(Failure::here("tuimeta-helper stopped")))
         };
         (id, answer)
     }
@@ -768,7 +847,7 @@ impl Meta {
         let tx = self.inner.tx.clone();
         tokio::spawn(async move {
             if let Err(e) = answer.await {
-                let _ = tx.send(MetaEvent::Error(e));
+                let _ = tx.send(MetaEvent::Error(e.message));
             }
         });
     }
@@ -779,6 +858,16 @@ impl Meta {
         method: &str,
         params: Value,
         event: impl FnOnce(Answer) -> Option<MetaEvent> + Send + 'static,
+    ) -> u64 {
+        self.then_reply(method, params, |reply| event(reply.map_err(|e| e.message)))
+    }
+
+    /// [`then`](Self::then), for a request whose error code matters.
+    fn then_reply(
+        &self,
+        method: &str,
+        params: Value,
+        event: impl FnOnce(Reply) -> Option<MetaEvent> + Send + 'static,
     ) -> u64 {
         let (id, answer) = self.call(method, params);
         if self.is_detached() {
@@ -846,6 +935,25 @@ impl Meta {
         );
     }
 
+    /// Opens the network's encrypted backup (Messenger's) with the PIN the
+    /// user typed, answered by [`MetaEvent::Restored`]. Sent only on the
+    /// user's Enter, never again by itself: Messenger allows few wrong ones.
+    /// `attempt` comes back with the answer, so one for a PIN sent before a
+    /// logout can't be taken for a later one's.
+    pub fn restore_history(&self, network: Network, pin: &str, attempt: u64) {
+        self.then_reply(
+            "restore_history",
+            json!({"network": network, "pin": pin}),
+            move |reply| {
+                Some(MetaEvent::Restored {
+                    network,
+                    attempt,
+                    result: reply.map(|_| ()),
+                })
+            },
+        );
+    }
+
     /// Ends the session on the network and deletes what's kept for it.
     pub fn log_out(&self, network: Network) {
         self.spawn("logout", json!({"network": network}));
@@ -884,6 +992,9 @@ impl Meta {
         }
         let tx = self.inner.tx.clone();
         self.then("history", params, move |answer| {
+            let has_more = answer
+                .as_ref()
+                .is_ok_and(|result| result["has_more"].as_bool().unwrap_or(false));
             let messages = match answer {
                 // One message that doesn't read (a number out of range,
                 // say) costs that message, not the page around it.
@@ -905,6 +1016,7 @@ impl Meta {
                 chat_id,
                 page,
                 messages,
+                has_more,
             })
         });
     }
@@ -1287,13 +1399,81 @@ async fn write_lines(
     mut stdin: tokio::process::ChildStdin,
     mut lines: tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
 ) {
-    while let Some(Some(mut line)) = lines.recv().await {
-        line.push('\n');
-        if stdin.write_all(line.as_bytes()).await.is_err() {
+    while let Some(Some(line)) = lines.recv().await {
+        // The line ending goes on its own: pushed onto the line, it could
+        // move it to a bigger buffer and leave the old one unwiped.
+        let mut bytes = line.into_bytes();
+        let written = match stdin.write_all(&bytes).await {
+            Ok(()) => stdin.write_all(b"\n").await,
+            err => err,
+        };
+        overwrite(&mut bytes);
+        if written.is_err() {
             break;
         }
     }
+    // What was still waiting to go is wiped as it goes.
+    lines.close();
+    while let Ok(line) = lines.try_recv() {
+        discard(line);
+    }
     // Dropping stdin tells the helper to finish.
+}
+
+/// Drops a request line that won't be written, overwritten first.
+fn discard(line: Option<String>) {
+    if let Some(line) = line {
+        overwrite(&mut line.into_bytes());
+    }
+}
+
+/// A request's line, in a buffer made its exact size first, so writing it
+/// never moves it and leaves a copy behind unwiped.
+fn request_line(id: u64, method: &str, params: &Value) -> String {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let request = RequestLine { id, method, params };
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, &request);
+    let mut buf = Vec::with_capacity(count.0);
+    let _ = serde_json::to_writer(&mut buf, &request);
+    // serde_json writes UTF-8 only.
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+/// A request as it goes to the helper. Its fields are written in this
+/// order, which is the one the helper's answers mirror.
+#[derive(serde::Serialize)]
+struct RequestLine<'a> {
+    id: u64,
+    method: &'a str,
+    params: &'a Value,
+}
+
+/// Overwrites every string in `value` (a request's params, once they're in
+/// its line), so what the user typed for it doesn't stay in freed memory.
+fn wipe(value: &mut Value) {
+    match value {
+        Value::String(s) => overwrite(&mut std::mem::take(s).into_bytes()),
+        Value::Array(items) => items.iter_mut().for_each(wipe),
+        Value::Object(map) => map.values_mut().for_each(wipe),
+        _ => {}
+    }
+}
+
+/// Zeroes `bytes` in a way the compiler can't leave out as a write to
+/// memory about to be freed.
+pub fn overwrite(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
 }
 
 async fn read_lines(
@@ -1410,7 +1590,9 @@ fn too_long(inner: &Inner, start: &[u8]) {
         return;
     };
     if let Some(waiting) = inner.pending.lock().unwrap().remove(&id) {
-        let _ = waiting.send(Err("tuimeta-helper's answer was too big to read".into()));
+        let _ = waiting.send(Err(Failure::here(
+            "tuimeta-helper's answer was too big to read",
+        )));
     }
 }
 
@@ -1442,10 +1624,18 @@ fn on_line(inner: &Inner, line: &[u8]) -> Result<(), String> {
         .map_err(|_| "tuimeta-helper said something unexpected".to_string())?;
     if let Some(id) = value.get("id").and_then(Value::as_u64) {
         let answer = match value.get_mut("error") {
-            Some(error) if !error.is_null() => Err(error["message"]
-                .as_str()
-                .unwrap_or("Something went wrong.")
-                .to_string()),
+            Some(error) if !error.is_null() => Err(Failure {
+                code: error
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                message: error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Something went wrong.")
+                    .to_string(),
+            }),
             _ => Ok(value
                 .get_mut("result")
                 .map(Value::take)
@@ -1532,6 +1722,11 @@ fn event(mut value: Value, inner: &Inner) -> Option<MetaEvent> {
             qr: take(&mut value, "qr"),
             pairing: take(&mut value, "pairing"),
             expires: take(&mut value, "expires").unwrap_or_default(),
+        },
+        "encrypted_history" => MetaEvent::EncryptedHistory {
+            network: take(&mut value, "network")?,
+            state: take(&mut value, "state").unwrap_or(BackupState::NoBackup),
+            attempts_left: take(&mut value, "attempts_left"),
         },
         _ => return None,
     })
@@ -2081,16 +2276,17 @@ mod tests {
 
     #[test]
     fn only_a_helper_speaking_this_protocol_is_used() {
-        check_hello(br#"{"event":"hello","version":10,"helper":"0.1.0"}"#).unwrap();
-        let newer = check_hello(br#"{"event":"hello","version":11}"#).unwrap_err();
+        check_hello(br#"{"event":"hello","version":11,"helper":"0.1.0"}"#).unwrap();
+        let newer = check_hello(br#"{"event":"hello","version":12}"#).unwrap_err();
         assert!(newer.to_string().contains("same release"), "{newer}");
         // Version 3 read `send_files` by path alone, so a file swapped after
         // the composer checked it would go out; version 4 has no feed,
         // version 5 no Threads, version 6 doesn't open posts by their links,
         // version 7 can't call off a load nobody waits for, version 8
         // never tells Threads what was in view, so its pages thin out, and
-        // version 9 only names a Threads reply's photos and videos.
-        for older in [3, 4, 5, 6, 7, 8, 9] {
+        // version 9 only names a Threads reply's photos and videos, and
+        // version 10 never offers Messenger's encrypted backup.
+        for older in [3, 4, 5, 6, 7, 8, 9, 10] {
             let line = format!(r#"{{"event":"hello","version":{older}}}"#);
             let older = check_hello(line.as_bytes()).unwrap_err();
             assert!(older.to_string().contains("same release"), "{older}");
@@ -2114,7 +2310,95 @@ mod tests {
             br#"{"id":8,"error":{"code":"not_found","message":"No such chat."}}"#,
         )
         .unwrap();
-        assert_eq!(rx.try_recv().unwrap().unwrap_err(), "No such chat.");
+        let failure = rx.try_recv().unwrap().unwrap_err();
+        assert_eq!(
+            (failure.code.as_str(), failure.message.as_str()),
+            ("not_found", "No such chat.")
+        );
+    }
+
+    #[test]
+    fn the_encrypted_backup_s_state_is_read_and_an_unknown_one_is_no_backup() {
+        let (inner, _rx) = inner();
+        let state = |line: &str| match event(serde_json::from_str(line).unwrap(), &inner) {
+            Some(MetaEvent::EncryptedHistory {
+                network,
+                state,
+                attempts_left,
+            }) => (network, state, attempts_left),
+            _ => panic!("not read: {line}"),
+        };
+        assert_eq!(
+            state(
+                r#"{"event":"encrypted_history","network":"messenger","state":"locked","attempts_left":4}"#
+            ),
+            (Network::Messenger, BackupState::Locked, Some(4))
+        );
+        assert_eq!(
+            state(r#"{"event":"encrypted_history","network":"messenger","state":"restored"}"#),
+            (Network::Messenger, BackupState::Restored, None)
+        );
+        for odd in [r#""none""#, r#""someday""#, "null", "3"] {
+            let line = format!(
+                r#"{{"event":"encrypted_history","network":"messenger","state":{odd},"attempts_left":"x"}}"#
+            );
+            assert_eq!(
+                state(&line),
+                (Network::Messenger, BackupState::NoBackup, None),
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pin_s_answer_keeps_its_error_code() {
+        let (mut inner, mut rx) = inner();
+        // A helper to write to, whose lines nobody reads.
+        let (out_tx, _out_rx) = unbounded_channel();
+        inner.out = Some(out_tx);
+        let inner = Arc::new(inner);
+        let meta = Meta {
+            inner: inner.clone(),
+        };
+        meta.restore_history(Network::Messenger, "123456", 7);
+        let sent = meta.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "restore_history");
+        assert_eq!(sent[0].1, json!({"network": "messenger", "pin": "123456"}));
+        on_line(
+            &inner,
+            br#"{"id":1,"error":{"code":"wrong_pin","message":"That PIN isn't right: 3 tries left."}}"#,
+        )
+        .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let MetaEvent::Restored {
+            network,
+            attempt,
+            result,
+        } = event
+        else {
+            panic!("not the PIN's answer");
+        };
+        assert_eq!((network, attempt), (Network::Messenger, 7));
+        let failure = result.unwrap_err();
+        assert_eq!(failure.code, "wrong_pin");
+        assert_eq!(failure.message, "That PIN isn't right: 3 tries left.");
+    }
+
+    #[test]
+    fn a_request_line_is_its_exact_size_and_its_params_are_wiped_after() {
+        let mut params = json!({"network": "messenger", "pin": "123456", "list": ["secret"]});
+        let line = request_line(3, "restore_history", &params);
+        assert_eq!(line.capacity(), line.len(), "never grown, so never moved");
+        assert_eq!(
+            line,
+            r#"{"id":3,"method":"restore_history","params":{"list":["secret"],"network":"messenger","pin":"123456"}}"#
+        );
+        wipe(&mut params);
+        assert_eq!(params, json!({"network": "", "pin": "", "list": [""]}));
     }
 
     #[tokio::test]
@@ -2166,7 +2450,7 @@ mod tests {
         assert_eq!(stop.why, "tuimeta-helper stopped", "at the end, not before");
         assert!(!stop.kill, "its output ended: it's finishing anyway");
         let failed = huge.try_recv().unwrap().unwrap_err();
-        assert!(failed.contains("too big"), "{failed}");
+        assert!(failed.message.contains("too big"), "{failed:?}");
         assert!(small.try_recv().unwrap().is_ok());
         assert!(matches!(
             rx.try_recv(),

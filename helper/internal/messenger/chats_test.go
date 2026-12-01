@@ -64,6 +64,60 @@ func TestLoadChatsPagesNewestFirstAndAsksForOlderThreads(t *testing.T) {
 	}
 }
 
+func TestAnUpdatedThreadCanStillBeAnsweredUnlessItSaysWhyNot(t *testing.T) {
+	h := newHarness(t)
+	h.apply(&table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{dmThread(aliceID, -5, -5, 0)}})
+	h.load()
+	for _, tc := range []struct {
+		name   string
+		reason any
+		want   bool
+	}{
+		{"left out", nil, true},
+		{"zero", int64(0), true},
+		{"zero as a JSON number", float64(0), true},
+		{"a reason", int64(3), false},
+	} {
+		h.rec.reset()
+		h.apply(&table.LSTable{LSUpdateOrInsertThread: []*table.LSUpdateOrInsertThread{
+			{ThreadKey: aliceID, ThreadType: table.ONE_TO_ONE, LastActivityTimestampMs: ms(-4), CannotReplyReason: tc.reason},
+		}})
+		chats := h.rec.chats()
+		if len(chats) != 1 || chats[0].CanSend != tc.want {
+			t.Errorf("%s: chats %+v, want can send %v", tc.name, chats, tc.want)
+		}
+	}
+}
+
+func TestAnyReasonACloseChatGivesClosesIt(t *testing.T) {
+	for _, tc := range []struct {
+		v    any
+		want bool
+	}{
+		{nil, false}, {int64(0), false}, {float64(0), false}, {"", false}, {"0", false}, {"false", false}, {false, false},
+		{int32(0), false}, {uint64(0), false}, {int8(0), false}, {float32(0), false},
+		{int64(2), true}, {"blocked", true}, {int32(3), true}, {uint16(1), true}, {map[string]any{"why": 1}, true},
+	} {
+		if got := reasonGiven(tc.v); got != tc.want {
+			t.Errorf("%#v: %v", tc.v, got)
+		}
+	}
+}
+
+func TestAFlagIsOnOnlyWhenItSaysSo(t *testing.T) {
+	for _, tc := range []struct {
+		v    any
+		want bool
+	}{
+		{nil, false}, {int32(0), false}, {uint8(0), false}, {"0", false}, {"false", false}, {false, false},
+		{int32(1), true}, {uint64(1), true}, {float32(1), true}, {"1", true}, {true, true},
+	} {
+		if got := flagOn(tc.v); got != tc.want {
+			t.Errorf("%#v: %v", tc.v, got)
+		}
+	}
+}
+
 func TestANewChatAfterTheListLoadedIsSentAtOnce(t *testing.T) {
 	h := newHarness(t)
 	h.apply(&table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{dmThread(aliceID, -5, -5, 0)}})
@@ -182,6 +236,171 @@ func TestAnEncryptedGroupsFacebookThreadIsTheSameChat(t *testing.T) {
 	h.apply(&table.LSTable{LSSyncUpdateThreadName: []*table.LSSyncUpdateThreadName{{ThreadKey: fbKey, ThreadName: "Books"}}})
 	if h.chat(waKey).name != "Books" || h.chat(waKey).threadKey() != fbKey {
 		t.Error("rename by the Facebook key")
+	}
+}
+
+func TestAnEncryptedOneToOneChatMappedUnderAKeyOfItsOwnStaysOneToOne(t *testing.T) {
+	h := newHarness(t)
+	// Since November 2026 Messenger maps a one-to-one encrypted chat under a
+	// Facebook key of its own, without saying which kind of chat it is.
+	const fbKey int64 = 555
+	h.apply(&table.LSTable{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{ThreadKey: fbKey, ThreadJID: aliceID}}})
+	c := h.chat(aliceID)
+	h.m.mu.Lock()
+	title := h.m.title(c)
+	h.m.mu.Unlock()
+	if c.kind != proto.DM || c.jid().String() != "100002@msgr" || title != "Alice Example" {
+		t.Fatalf("taken for %v at %v, titled %q", c.kind, c.jid(), title)
+	}
+	// Its messages, the backup's included, are filed under her chat.
+	h.m.receiveWA(waMsg(jid(aliceID), jid(aliceID), "M1", -1, waText("hi"), nil))
+	if c := h.chat(aliceID); c.kind != proto.DM || c.jid().String() != "100002@msgr" {
+		t.Errorf("a message made it %v at %v", c.kind, c.jid())
+	}
+
+	// A group's mapping, its Facebook thread known, is still a group's.
+	const groupFB, groupWA int64 = 900002, 778
+	h.apply(&table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{groupThread(groupFB, "Trip", -5)}})
+	h.apply(&table.LSTable{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{ThreadKey: groupFB, ThreadJID: groupWA}}})
+	if g := h.chat(groupWA); g.kind != proto.Group || g.jid().String() != "778@g.us" {
+		t.Errorf("the group was taken for %v at %v", g.kind, g.jid())
+	}
+}
+
+func TestAChatOnlyAMappingNamesWaitsToBeListedUntilItsKindIsSaid(t *testing.T) {
+	h := newHarness(t)
+	h.load()
+	h.rec.reset()
+	// Someone Messenger hasn't named yet: the mapping alone can't tell
+	// whether it's their chat or a group.
+	const fbKey, waKey int64 = 555, 100009
+	h.apply(&table.LSTable{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{ThreadKey: fbKey, ThreadJID: waKey}}})
+	if c := h.chat(waKey); !c.kindUnknown() {
+		t.Fatalf("taken for %v", c.kind)
+	}
+	if chats := h.rec.chats(); len(chats) != 0 {
+		t.Errorf("listed: %+v", chats)
+	}
+	h.apply(&table.LSTable{LSVerifyHybridThreadExists: []*table.LSVerifyHybridThreadExists{{ThreadKey: fbKey, ThreadJID: waKey, ThreadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE, LastActivityTimestampMS: ms(-2)}}})
+	if c := h.chat(waKey); c.kind != proto.DM || c.other != waKey || c.jid().String() != "100009@msgr" {
+		t.Errorf("then %v at %v", c.kind, c.jid())
+	}
+	if chats := h.rec.chats(); len(chats) != 1 {
+		t.Errorf("listed once its kind is said: %+v", chats)
+	}
+}
+
+func TestNothingGoesToAChatWhoseKindIsUnknown(t *testing.T) {
+	h := newHarness(t)
+	h.load()
+	const fbKey, waKey int64 = 555, 100009
+	h.apply(&table.LSTable{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{ThreadKey: fbKey, ThreadJID: waKey}}})
+	c := h.chat(waKey)
+	if !c.kindUnknown() {
+		t.Fatal("its kind is known")
+	}
+	if err := h.m.Send(context.Background(), h.outgoing(c, "hi", nil, nil)); !hasCode(err, proto.NetworkError) {
+		t.Errorf("send gave %v", err)
+	}
+	ref := backend.ChatRef{ID: c.id, Network: proto.Messenger, NetID: c.netID()}
+	if err := h.m.SetTyping(context.Background(), ref, true); err != nil {
+		t.Errorf("typing gave %v", err)
+	}
+	h.e2ee.mu.Lock()
+	defer h.e2ee.mu.Unlock()
+	if len(h.e2ee.sent) != 0 || len(h.e2ee.presences) != 0 {
+		t.Errorf("sent %+v, typing %v", h.e2ee.sent, h.e2ee.presences)
+	}
+}
+
+func TestReadingAChatWhoseKindIsUnknownReadsItHere(t *testing.T) {
+	h := newHarness(t)
+	h.openKept()
+	h.load()
+	const fbKey, waKey int64 = 555, 100009
+	h.apply(&table.LSTable{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{ThreadKey: fbKey, ThreadJID: waKey}}})
+	// Their message on Facebook's side: it doesn't say whose the chat is.
+	h.m.mu.Lock()
+	c := h.m.chats[waKey]
+	c.unread = 1
+	h.m.mu.Unlock()
+	h.apply(&table.LSTable{LSInsertMessage: []*table.LSInsertMessage{textMsg(fbKey, "mid.$q", waKey, -1, "hello?")}})
+	h.m.mu.Lock()
+	id := c.msgs["mid.$q"].ids[0]
+	h.m.mu.Unlock()
+	if err := h.m.MarkRead(context.Background(), h.ref(c, id)); err != nil {
+		t.Fatal(err)
+	}
+	if c := h.chat(waKey); c.unread != 0 {
+		t.Errorf("still %d unread", c.unread)
+	}
+	reads, err := h.kept().reads(context.Background())
+	if err != nil || reads[c.netID()] == 0 {
+		t.Errorf("how far it was read isn't kept: %v, %v", reads, err)
+	}
+	fb := false
+	for _, task := range h.meta.sent() {
+		_, ok := task.(*socket.ThreadMarkReadTask)
+		fb = fb || ok
+	}
+	if !fb {
+		t.Error("Facebook's receipt for its own message didn't go")
+	}
+	h.e2ee.mu.Lock()
+	defer h.e2ee.mu.Unlock()
+	if len(h.e2ee.reads) != 0 {
+		t.Errorf("receipts went to %+v", h.e2ee.reads)
+	}
+}
+
+func TestANamelessRowLeavesTheKindUnknown(t *testing.T) {
+	h := newHarness(t)
+	h.load()
+	const fbKey, waKey int64 = 555, 778
+	mapping := &table.LSTable{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{ThreadKey: fbKey, ThreadJID: waKey}}}
+	h.apply(mapping)
+	// A row for the key that names nobody (a group's may be one), then the
+	// mapping again: still nothing says whose it is.
+	h.apply(&table.LSTable{LSDeleteThenInsertContact: []*table.LSDeleteThenInsertContact{{Id: waKey}}})
+	h.apply(mapping)
+	if c := h.chat(waKey); !c.kindUnknown() {
+		t.Errorf("taken for %v at %v", c.kind, c.jid())
+	}
+}
+
+func TestAChatWhoseKindIsUnknownIsPlacedOnceSomethingSays(t *testing.T) {
+	h := newHarness(t)
+	const fbKey, waKey int64 = 555, 100009
+	mapping := &table.LSTable{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{ThreadKey: fbKey, ThreadJID: waKey}}}
+	h.apply(mapping)
+	// Messenger names them in a later table, and maps the chat again.
+	h.apply(&table.LSTable{LSVerifyContactRowExists: []*table.LSVerifyContactRowExists{{ContactId: waKey, Name: "Đoàn Văn Minh"}}})
+	h.apply(mapping)
+	if c := h.chat(waKey); c.kind != proto.DM || c.jid().String() != "100009@msgr" {
+		t.Errorf("once named: %v at %v", c.kind, c.jid())
+	}
+
+	// Facebook's own row for the thread, saying it's one-to-one.
+	const rowFB, rowWA int64 = 557, 100011
+	h.apply(&table.LSTable{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{ThreadKey: rowFB, ThreadJID: rowWA}}})
+	h.apply(&table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{dmThread(rowFB, -3, -3, 0)}})
+	if c := h.chat(rowWA); c.kind != proto.DM || c.kindUnknown() || !c.encrypted || c.jid().String() != "100011@msgr" {
+		t.Errorf("after its row: %v at %v", c.kind, c.jid())
+	}
+	// Or a group's.
+	const grpFB, grpWA int64 = 558, 779
+	h.apply(&table.LSTable{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{ThreadKey: grpFB, ThreadJID: grpWA}}})
+	h.apply(&table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{groupThread(grpFB, "Trip", -3)}})
+	if c := h.chat(grpWA); c.kind != proto.Group || !c.encrypted || c.jid().String() != "779@g.us" {
+		t.Errorf("after the group's row: %v at %v", c.kind, c.jid())
+	}
+
+	// A message from the person, for one nobody named.
+	const otherFB, otherWA int64 = 556, 100010
+	h.apply(&table.LSTable{LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{ThreadKey: otherFB, ThreadJID: otherWA}}})
+	h.m.receiveWA(waMsg(jid(otherWA), jid(otherWA), "P1", -1, waText("hi"), nil))
+	if c := h.chat(otherWA); c.kind != proto.DM || c.other != otherWA || c.jid().String() != "100010@msgr" {
+		t.Errorf("after their message: %v at %v", c.kind, c.jid())
 	}
 }
 

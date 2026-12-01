@@ -129,6 +129,7 @@ func (f *Fake) ready(self *person) {
 	f.d.Events.Account(f.net, proto.Connecting, 0, "", "")
 	f.d.Events.Account(f.net, proto.Ready, self.id, self.name, "")
 	f.d.Events.User(self.user(f.net))
+	f.tellBackup()
 }
 
 var errLinkCancelled = proto.Err(proto.Cancelled, "Linking was cancelled.")

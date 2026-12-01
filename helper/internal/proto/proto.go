@@ -10,7 +10,7 @@ import (
 )
 
 // Version is the protocol version the hello line announces.
-const Version = 10
+const Version = 11
 
 // Network is "messenger", "instagram", "whatsapp" or "threads".
 type Network string
@@ -227,6 +227,8 @@ type Message struct {
 	Service       string       `json:"service,omitempty"`
 	LinkPreview   *LinkPreview `json:"link_preview,omitempty"`
 	Unsupported   string       `json:"unsupported,omitempty"`
+	// History: read from an encrypted backup, not just arrived.
+	History bool `json:"history,omitempty"`
 }
 
 // MarshalJSON writes empty lists as [] rather than null, and a missing state

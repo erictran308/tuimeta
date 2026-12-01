@@ -23,28 +23,29 @@ var handlers map[string]handler
 
 func init() {
 	handlers = map[string]handler{
-		"login_cookies": (*Server).loginCookies,
-		"login_link":    (*Server).loginLink,
-		"cancel_login":  (*Server).cancelLogin,
-		"logout":        (*Server).logout,
-		"load_chats":    (*Server).loadChats,
-		"history":       (*Server).history,
-		"get_message":   (*Server).getMessage,
-		"send_text":     (*Server).sendText,
-		"send_files":    (*Server).sendFiles,
-		"edit_text":     (*Server).editText,
-		"delete":        (*Server).delete,
-		"react":         (*Server).react,
-		"mark_read":     (*Server).markRead,
-		"typing":        (*Server).typing,
-		"download":      (*Server).download,
-		"search":        (*Server).search,
-		"open_dm":       (*Server).openDM,
-		"mute":          (*Server).mute,
-		"load_feed":     (*Server).loadFeed,
-		"load_comments": (*Server).loadComments,
-		"load_post":     (*Server).loadPost,
-		"cancel":        (*Server).cancelCall,
+		"login_cookies":   (*Server).loginCookies,
+		"login_link":      (*Server).loginLink,
+		"cancel_login":    (*Server).cancelLogin,
+		"restore_history": (*Server).restoreHistory,
+		"logout":          (*Server).logout,
+		"load_chats":      (*Server).loadChats,
+		"history":         (*Server).history,
+		"get_message":     (*Server).getMessage,
+		"send_text":       (*Server).sendText,
+		"send_files":      (*Server).sendFiles,
+		"edit_text":       (*Server).editText,
+		"delete":          (*Server).delete,
+		"react":           (*Server).react,
+		"mark_read":       (*Server).markRead,
+		"typing":          (*Server).typing,
+		"download":        (*Server).download,
+		"search":          (*Server).search,
+		"open_dm":         (*Server).openDM,
+		"mute":            (*Server).mute,
+		"load_feed":       (*Server).loadFeed,
+		"load_comments":   (*Server).loadComments,
+		"load_post":       (*Server).loadPost,
+		"cancel":          (*Server).cancelCall,
 	}
 }
 
@@ -221,6 +222,71 @@ func (s *Server) loginLink(c *call) (any, error) {
 	}
 	hlog.Info("linked", hlog.Str("network", string(n)))
 	return nil, nil
+}
+
+// notReady is what a request that needs n ready answers while n is in
+// state: a moment's reconnect isn't a logout.
+func notReady(n proto.Network, state proto.AccountState) *proto.Error {
+	if state == proto.Connecting {
+		return proto.Err(proto.NotLoggedIn, n.Title()+" is reconnecting; try again in a moment.")
+	}
+	return proto.ErrLoggedOut(n)
+}
+
+// restoreHistory opens a network's encrypted backup with the PIN the user
+// typed. The PIN is checked to be six digits, never logged, and its copies
+// here (the request's params, as read, and the digits) are overwritten once
+// the backend is done with it, whatever came of it: it's never made a
+// string, which couldn't be.
+func (s *Server) restoreHistory(c *call) (any, error) {
+	defer clear(c.params)
+	p, err := decode[struct {
+		Network string          `json:"network"`
+		PIN     json.RawMessage `json:"pin"`
+	}](c.params)
+	defer clear(p.PIN)
+	if err != nil {
+		return nil, err
+	}
+	var pin []byte
+	if q := p.PIN; len(q) == 8 && q[0] == '"' && q[7] == '"' {
+		pin = append(pin, q[1:7]...)
+	}
+	defer clear(pin)
+	n, b, err := s.network(p.Network)
+	if err != nil {
+		return nil, err
+	}
+	r, ok := b.(backend.HistoryRestorer)
+	if !ok || !n.HasBackup() {
+		return nil, proto.Err(proto.BadRequest, n.Title()+" has no encrypted backup to restore.")
+	}
+	if !sixDigits(pin) {
+		return nil, proto.Err(proto.BadRequest, "The PIN is the 6 digits you set in "+n.Title()+".")
+	}
+	if state := s.Events.State(n); state != proto.Ready {
+		return nil, notReady(n, state)
+	}
+	hlog.Info("restoring encrypted history", hlog.Str("network", string(n)))
+	if err := r.RestoreHistory(c.ctx, pin); err != nil {
+		hlog.Info("encrypted history not restored", hlog.Str("network", string(n)), hlog.Kind(err))
+		return nil, err
+	}
+	hlog.Info("encrypted history restored", hlog.Str("network", string(n)))
+	return nil, nil
+}
+
+// sixDigits reports whether pin is exactly six ASCII digits.
+func sixDigits(pin []byte) bool {
+	if len(pin) != 6 {
+		return false
+	}
+	for _, d := range pin {
+		if d < '0' || d > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) cancelLogin(c *call) (any, error) {

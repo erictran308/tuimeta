@@ -193,6 +193,41 @@ func TestOnlyAnEmojiIsAnEncryptedReaction(t *testing.T) {
 	}
 }
 
+func TestAChangeInARunWithNoKeyStillTakesTheOneItReplaces(t *testing.T) {
+	ctx := context.Background()
+	s, err := openStore(ctx, filepath.Join(t.TempDir(), storeFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	at := time.UnixMilli(1 << 40)
+	if err := s.put(ctx, storedMessage{Chat: "1@msgr", Sender: "9@msgr", ID: "m0", TS: at, App: []byte{1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.put(ctx, storedMessage{Chat: "1@msgr", Sender: "8@msgr", ID: "r0", TS: at, App: []byte{2}, Kind: rowReaction, TargetSender: "9@msgr", TargetID: "m0"}); err != nil {
+		t.Fatal(err)
+	}
+	// A run with no key: the reaction's taken back (or changed), which
+	// can't be kept.
+	s.mode = storeNoKey
+	if err := s.put(ctx, storedMessage{Chat: "1@msgr", Sender: "8@msgr", ID: "r1", TS: at, App: []byte{3}, Kind: rowReaction, TargetSender: "9@msgr", TargetID: "m0"}); err != nil {
+		t.Fatal(err)
+	}
+	s.mode = storePlain
+	all, err := s.all(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range all {
+		if m.Kind == rowReaction {
+			t.Errorf("%s is kept: the next start would bring back the reaction it was", m.ID)
+		}
+	}
+	if len(all) != 1 {
+		t.Errorf("%d rows", len(all))
+	}
+}
+
 func TestPruningTakesTheEditsAndReactionsOfTheMessagesItDrops(t *testing.T) {
 	ctx := context.Background()
 	s, err := openStore(ctx, filepath.Join(t.TempDir(), storeFile))

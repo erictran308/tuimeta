@@ -178,6 +178,13 @@ func (e *Events) LoginCode(n proto.Network, attempt uint64, qr, pairing string, 
 	e.out(proto.LoginCodeEvent{Event: "login_code", Network: n, Attempt: attempt, QR: qr, Pairing: pairing, Expires: expires.Unix()})
 }
 
+// EncryptedHistory says where the account's encrypted backup stands for this
+// device; attemptsLeft is how many wrong PINs the network still allows, nil
+// when it didn't say.
+func (e *Events) EncryptedHistory(n proto.Network, state proto.HistoryState, attemptsLeft *int) {
+	e.out(proto.EncryptedHistoryEvent{Event: "encrypted_history", Network: n, State: state, AttemptsLeft: attemptsLeft})
+}
+
 // Error is something the user should see that no request caused.
 func (e *Events) Error(n proto.Network, msg string) {
 	e.out(proto.ErrorEvent{Event: "error", Network: n, Message: msg})

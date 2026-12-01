@@ -194,6 +194,78 @@ func (h *helper) everything(chat int64, limit int) []proto.Message {
 	return all
 }
 
+func TestMessengersFakeBackupOpensWithItsPINAndGivesOlderMessages(t *testing.T) {
+	h := startHelper(t, t.TempDir())
+	from := h.c.Mark()
+	h.login(proto.Messenger)
+	locked := h.c.Event("encrypted_history", from, func(wiretest.Line) bool { return true })
+	if wiretest.Field[string](t, locked, "state") != "locked" || wiretest.Field[string](t, locked, "network") != "messenger" {
+		t.Fatalf("first state %s", locked.Raw)
+	}
+	var enc proto.Chat
+	for _, c := range h.loadChats(proto.Messenger, 10) {
+		if c.Encrypted {
+			enc = c
+		}
+	}
+	if enc.ID == 0 {
+		t.Fatal("no encrypted chat")
+	}
+	before := len(h.everything(enc.ID, 50))
+
+	for _, p := range []map[string]any{
+		{"network": "messenger", "pin": "12a456"},
+		{"network": "messenger", "pin": "12345"},
+		{"network": "messenger"},
+		{"network": "whatsapp", "pin": "123456"},
+	} {
+		if l := h.c.Call("restore_history", p); l.Error == nil || l.Error.Code != proto.BadRequest {
+			t.Errorf("%v gave %s", p, l.Raw)
+		}
+	}
+	// Six digits written as JSON's unicode escapes (a backslash, a u, then
+	// each digit's code) aren't taken: the PIN is read as typed. The
+	// backslash is made here, so no tool reads the escapes as digits.
+	escaped := ""
+	for _, d := range "123456" {
+		escaped += string(rune(92)) + "u003" + string(d)
+	}
+	if l := h.c.Call("restore_history", json.RawMessage(`{"network":"messenger","pin":"`+escaped+`"}`)); l.Error == nil || l.Error.Code != proto.BadRequest {
+		t.Errorf("escaped digits gave %s", l.Raw)
+	}
+	from = h.c.Mark()
+	l := h.c.Call("restore_history", map[string]any{"network": "messenger", "pin": "000000"})
+	if l.Error == nil || l.Error.Code != proto.WrongPIN || !strings.Contains(l.Error.Message, "4 tries left") {
+		t.Fatalf("wrong PIN gave %s", l.Raw)
+	}
+	tries := h.c.Event("encrypted_history", from, func(wiretest.Line) bool { return true })
+	if wiretest.Field[int](t, tries, "attempts_left") != 4 {
+		t.Errorf("after a wrong PIN %s", tries.Raw)
+	}
+	from = h.c.Mark()
+	h.ok("restore_history", map[string]any{"network": "messenger", "pin": fake.FakePIN})
+	open := h.c.Event("encrypted_history", from, func(wiretest.Line) bool { return true })
+	if wiretest.Field[string](t, open, "state") != "restored" || open.Seq > h.c.Mark() {
+		t.Fatalf("after the PIN %s", open.Raw)
+	}
+	// One lands between two the chat had: it comes as a late message.
+	late := h.c.Event("message", from, func(l wiretest.Line) bool {
+		return strings.Contains(l.Raw, "between two you had")
+	})
+	if !wiretest.Field[proto.Message](t, late, "message").History {
+		t.Errorf("the late one isn't said to be history: %s", late.Raw)
+	}
+	after := h.everything(enc.ID, 50)
+	if len(after) != before+fake.BackupLen+1 || after[0].Text != "From the backup, message 1 of 40" {
+		t.Fatalf("%d messages before, %d after, the first %q", before, len(after), after[0].Text)
+	}
+	for _, m := range after {
+		if strings.HasPrefix(m.Text, "From the backup") && !m.History {
+			t.Fatalf("not said to be history: %+v", m)
+		}
+	}
+}
+
 func TestFakeLoginNeedsTheRequiredCookieNames(t *testing.T) {
 	h := startHelper(t, t.TempDir())
 	l := h.c.Call("login_cookies", map[string]any{"network": "messenger", "cookies": "c_user=1; xs=2"})

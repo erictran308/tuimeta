@@ -25,7 +25,8 @@ const (
 // History answers from the messages the backend has, asking Messenger for
 // older pages while the answer would come up short. Encrypted chats have no
 // history on the server: they have what arrived since this device was
-// linked, and that's what they answer with.
+// linked, and, once the encrypted backup is open to it, what the backup has
+// before that.
 func (m *Messenger) History(ctx context.Context, ref backend.ChatRef, q history.Query) (history.Page, error) {
 	for fetches := 0; ; fetches++ {
 		m.mu.Lock()
@@ -34,25 +35,65 @@ func (m *Messenger) History(ctx context.Context, ref backend.ChatRef, q history.
 			m.mu.Unlock()
 			return history.Page{}, err
 		}
-		page := c.log.Page(q)
-		need := m.needsOlder(c, q, page)
+		m.openBackupOf(c)
+		page := m.pageOf(c, q)
+		gap, fromBackup := m.needsBackup(c, q, page, fetches)
+		need := !fromBackup && m.needsOlder(c, q, page)
 		var oldest *message
 		if need {
 			oldest = m.oldestFB(c)
 		}
 		key, thread := c.key, c.threadKey()
 		m.mu.Unlock()
-		if !need || fetches >= MaxHistoryFetches {
-			return page, nil
+		if (!need && !fromBackup) || fetches >= MaxHistoryFetches {
+			return m.gave(ref.ID, page), nil
 		}
-		if err := m.fetchOlder(ctx, key, thread, oldest); err != nil {
+		fetch := func() error { return m.fetchOlder(ctx, key, thread, oldest) }
+		if fromBackup {
+			fetch = func() error { return m.fetchBackup(ctx, key, q.Limit, gap) }
+		}
+		if err := fetch(); err != nil {
+			if fromBackup {
+				// What's here still answers, held at where the backup was
+				// read to, as before (more is said, and asked again on the
+				// next scroll): handing Facebook's older messages out now
+				// would leave the backup's for between pages already shown.
+				// A chat whose pages keep failing stops reading the backup
+				// (MaxBackupFailures), and then they come.
+				// With nothing above where the backup was read to (a chat
+				// with none of its own encrypted messages here yet), what's
+				// here answers whole: the backup's, once read, come as late
+				// ones among them, rather than the chat showing nothing.
+				m.mu.Lock()
+				if c, cerr := m.chatOf(ref.ID); cerr == nil {
+					if page = m.pageOf(c, q); len(page.Messages) == 0 {
+						page = c.log.Page(q)
+					}
+				}
+				m.mu.Unlock()
+			}
 			if fetches == 0 && len(page.Messages) == 0 {
 				return history.Page{}, err
 			}
 			hlog.Info("messenger: older messages didn't come", hlog.Kind(err))
-			return page, nil
+			return m.gave(ref.ID, page), nil
 		}
 	}
+}
+
+// gave notes page as given to the app for chat id, and returns it.
+func (m *Messenger) gave(id int64, page history.Page) history.Page {
+	if len(page.Messages) == 0 {
+		return page
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c, err := m.chatOf(id); err == nil {
+		if first := page.Messages[0].ID; c.given == 0 || first < c.given {
+			c.given = first
+		}
+	}
+	return page
 }
 
 // needsOlder reports whether the answer to q would get better with an older
@@ -87,6 +128,22 @@ func (m *Messenger) oldestFB(c *chat) *message {
 		}
 	}
 	return oldest
+}
+
+// newestFB is the newest of c's messages from Facebook's own history (no
+// encrypted one, event or service line), or nil; m.mu is held. In an
+// encrypted chat that has some, it's about when the chat was encrypted.
+func (m *Messenger) newestFB(c *chat) *message {
+	var newest *message
+	for _, msg := range c.msgs {
+		if msg.wa != nil || len(msg.ids) == 0 || isEvent(msg) || msg.service != "" {
+			continue
+		}
+		if newest == nil || msg.ms > newest.ms {
+			newest = msg
+		}
+	}
+	return newest
 }
 
 func isEvent(msg *message) bool { return len(msg.netID) > 9 && msg.netID[:9] == "wa-event:" }

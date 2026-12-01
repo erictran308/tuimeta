@@ -123,6 +123,15 @@ func TestDisappearingMessagesGoWhenTheirSenderSaid(t *testing.T) {
 	if rows := h.rows(); len(rows) != 1 || rows[0].ID != "K1" {
 		t.Errorf("kept %+v", rows)
 	}
+	// The one counted from its sending stays out of the backup by its own
+	// time; the one counted from when it was seen would start again there,
+	// so that it went is kept.
+	if gones, err := h.kept().gones(context.Background()); err != nil || len(gones) != 1 {
+		t.Errorf("kept as gone: %v, %v", gones, err)
+	}
+	if h.chat(aliceID).gone[waNetID(jid(aliceID), "D1")] || !h.chat(aliceID).gone[waNetID(jid(aliceID), "D2")] {
+		t.Errorf("gone %v", h.chat(aliceID).gone)
+	}
 }
 
 func TestDisappearedMessagesDontComeBackAtTheNextStart(t *testing.T) {

@@ -514,8 +514,10 @@ impl Chats {
             .sum()
     }
 
-    pub fn set_my_id(&mut self, network: Network, id: i64) {
-        self.my_ids.insert(network, id);
+    /// Records your id on `network`, and says whether it was another
+    /// account's before (a login as someone else, without a logout).
+    pub fn set_my_id(&mut self, network: Network, id: i64) -> bool {
+        self.my_ids.insert(network, id).is_some_and(|old| old != id)
     }
 
     /// Forgets a network's chats and your id on it, once logged out.

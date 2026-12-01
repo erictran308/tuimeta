@@ -60,6 +60,7 @@ pub(crate) mod feed;
 mod help;
 mod messages;
 mod motion;
+mod pin;
 pub(crate) mod threads;
 mod viewer;
 
@@ -618,6 +619,7 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         || app.photo_view.is_some()
         || app.picker.is_some()
         || app.confirm.is_some()
+        || app.pin.is_some()
         || app.settings_menu.is_some()
         || app
             .prompt
@@ -853,6 +855,13 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
             app.confirm.is_some(),
             colors,
         );
+    }
+    if let Some(prompt) = &app.pin {
+        let attempts_left = app
+            .backups
+            .get(&prompt.network)
+            .and_then(|b| b.attempts_left);
+        pin::draw(frame, chat_area, prompt, attempts_left, colors);
     }
     if let Some(confirm) = &app.confirm {
         draw_confirm(frame, chat_area, confirm, colors);
@@ -2189,6 +2198,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 _ => "  `y` open · `n` or `Esc` cancel",
             },
         ),
+        _ if app.pin.as_ref().is_some_and(|p| p.locked || p.sending) => (normal, "  `Esc` close"),
+        _ if app.pin.is_some() => (
+            normal,
+            "  type the 6 digits · `Backspace` delete · `Ctrl-u` clear · `Enter` restore · `Esc` close",
+        ),
         _ if app.settings_menu.as_ref().map(|m| m.tab) == Some(HelpTab::Shortcuts) => {
             (normal, "  `j/k` scroll · `Tab` settings · `Esc` close")
         }
@@ -2321,6 +2335,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         Side::Right => hints.replace("`h` back", "`l` back"),
     };
     let popup = app.settings_menu.is_some()
+        || app.pin.is_some()
         || app.resizing.is_some()
         || app.delete_menu.is_some()
         || app.react_menu.is_some()

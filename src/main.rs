@@ -17,6 +17,7 @@ mod ogg;
 mod opus;
 mod pepper;
 mod picker;
+mod pin;
 mod player;
 mod reactions;
 mod search;

@@ -18,7 +18,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("?", "This help, and settings"),
             (
                 ":",
-                "Type a command (Tab completes): login, logout, following, for-you",
+                "Type a command (Tab completes): login, logout, following, for-you, restore",
             ),
             (
                 "s",
@@ -215,6 +215,21 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Complete a command (again for the next one), or the path of a file to attach",
             ),
             ("Esc / Ctrl-c", "Cancel"),
+        ],
+    ),
+    (
+        "Restoring encrypted history (:restore)",
+        &[
+            (
+                "0-9",
+                "Messenger's backup PIN, shown as dots; a pasted PIN goes in too",
+            ),
+            ("Backspace / Ctrl-u", "Take back a digit / all of them"),
+            (
+                "Enter",
+                "Send it, once, to open the backup (Messenger allows few wrong PINs)",
+            ),
+            ("Esc / Ctrl-c", "Close"),
         ],
     ),
     (

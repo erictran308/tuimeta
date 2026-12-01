@@ -18,6 +18,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waMediaTransport"
 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	waTypes "go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/util/keys"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
@@ -207,6 +208,7 @@ func (f *fakeMeta) sent() []socket.Task {
 
 // fakeE2EE is an encrypted chats' connection that records calls.
 type fakeE2EE struct {
+	identity  *keys.KeyPair
 	mu        sync.Mutex
 	sent      []sentFB
 	reads     []readCall
@@ -313,8 +315,9 @@ func (f *fakeE2EE) GetGroupInfo(context.Context, waTypes.JID) (*waTypes.GroupInf
 	return f.group, nil
 }
 
-func (f *fakeE2EE) OwnJID() waTypes.JID { return fakeOwnJID }
-func (f *fakeE2EE) Disconnect()         {}
+func (f *fakeE2EE) OwnJID() waTypes.JID        { return fakeOwnJID }
+func (f *fakeE2EE) IdentityKey() *keys.KeyPair { return f.identity }
+func (f *fakeE2EE) Disconnect()                {}
 
 // harness is a logged-in backend with fake connections.
 type harness struct {

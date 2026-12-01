@@ -26,6 +26,7 @@ import (
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
 	"github.com/erictran308/tuimeta/helper/internal/ids"
 	"github.com/erictran308/tuimeta/helper/internal/instagram"
+	"github.com/erictran308/tuimeta/helper/internal/keychain"
 	"github.com/erictran308/tuimeta/helper/internal/messenger"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
 	"github.com/erictran308/tuimeta/helper/internal/server"
@@ -121,11 +122,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, quiet func())
 	defer stop()
 	signal.Ignore(syscall.SIGPIPE)
 
-	filesDir := "files"
+	filesDir, keys := "files", keychain.System()
 	if o.fake {
-		filesDir = "fake"
+		filesDir, keys = "fake", nil
 	}
-	srv := server.New(server.Config{DataDir: o.dataDir, HelperVersion: Version, FilesDir: filesDir}, store, stdout)
+	srv := server.New(server.Config{DataDir: o.dataDir, HelperVersion: Version, FilesDir: filesDir, Keychain: keys}, store, stdout)
 	for _, n := range proto.Networks {
 		switch {
 		case o.fake:

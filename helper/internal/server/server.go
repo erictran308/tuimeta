@@ -19,6 +19,7 @@ import (
 	"github.com/erictran308/tuimeta/helper/internal/download"
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
 	"github.com/erictran308/tuimeta/helper/internal/ids"
+	"github.com/erictran308/tuimeta/helper/internal/keychain"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
 	"github.com/erictran308/tuimeta/helper/internal/session"
 )
@@ -31,6 +32,9 @@ type Config struct {
 	// FilesDir is the folder under DataDir downloads go to ("files", or
 	// "fake" in fake mode).
 	FilesDir string
+	// Keychain keeps the keys backends encrypt what they store with: the
+	// system's, nil where there's none and in fake mode.
+	Keychain keychain.Keychain
 }
 
 // Server is one run of the helper.
@@ -120,6 +124,7 @@ func (s *Server) Deps(n proto.Network) backend.Deps {
 		Outbox:    s.Outbox,
 		Session:   session.New(s.cfg.DataDir, n),
 		Downloads: s.Downloads,
+		Keychain:  s.cfg.Keychain,
 	}
 }
 

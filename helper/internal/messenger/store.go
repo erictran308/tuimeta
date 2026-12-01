@@ -16,6 +16,7 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 
 	"github.com/erictran308/tuimeta/helper/internal/fsutil"
+	"github.com/erictran308/tuimeta/helper/internal/sealed"
 
 	// A SQLite written in Go, so the helper still builds with CGO_ENABLED=0.
 	// It registers the "sqlite" driver; mautrix's dbutil reads any driver
@@ -33,6 +34,10 @@ type e2eeStore struct {
 	db        *sql.DB
 	container *sqlstore.Container
 	path      string
+	// mode is how messages' payloads and the backup's keys are kept, with
+	// box sealing them (storeSealed); see unlock.
+	mode storeMode
+	box  *sealed.Box
 }
 
 // openStore opens the database at path, made 0600 before SQLite ever opens
@@ -93,6 +98,30 @@ func (s *e2eeStore) upgrade(ctx context.Context) error {
 			chat       TEXT    NOT NULL PRIMARY KEY,
 			read_up_to INTEGER NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS tuimeta_e2ee_owner (
+			id      INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+			account INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS tuimeta_e2ee_key (
+			id     INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+			key_id TEXT    NOT NULL,
+			path   TEXT    NOT NULL DEFAULT ''
+		);
+		CREATE TABLE IF NOT EXISTS tuimeta_e2ee_gap (
+			from_ms INTEGER NOT NULL,
+			to_ms   INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS tuimeta_e2ee_backup (
+			id     INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+			device BLOB    NOT NULL,
+			sealed INTEGER NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS tuimeta_e2ee_gone (
+			chat   TEXT    NOT NULL,
+			net_id TEXT    NOT NULL,
+			at     INTEGER NOT NULL,
+			PRIMARY KEY (chat, net_id)
+		);
 	`); err != nil {
 		return err
 	}
@@ -120,11 +149,23 @@ func (s *e2eeStore) upgrade(ctx context.Context) error {
 		{"target_sender", "TEXT NOT NULL DEFAULT ''"},
 		{"target_id", "TEXT NOT NULL DEFAULT ''"},
 		{"expires", "INTEGER NOT NULL DEFAULT 0"},
+		// Whether app is sealed with the store's key (see unlock).
+		{"sealed", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if have[col.name] {
 			continue
 		}
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE tuimeta_e2ee_message ADD COLUMN `+col.name+` `+col.def); err != nil {
+			return err
+		}
+	}
+	// The key's place (ownKey), which a store made before it lacks.
+	var hasPath int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('tuimeta_e2ee_key') WHERE name = 'path'`).Scan(&hasPath); err != nil {
+		return err
+	}
+	if hasPath == 0 {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE tuimeta_e2ee_key ADD COLUMN path TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -138,11 +179,78 @@ func (s *e2eeStore) upgrade(ctx context.Context) error {
 
 func (s *e2eeStore) Close() error { return s.db.Close() }
 
-// clear forgets every kept message and read point (another account's, or
-// none's).
+// clear forgets every kept message, read point and the backup's keys
+// (another account's, or none's).
 func (s *e2eeStore) clear(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_message; DELETE FROM tuimeta_e2ee_read`)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_message; DELETE FROM tuimeta_e2ee_read; DELETE FROM tuimeta_e2ee_backup; DELETE FROM tuimeta_e2ee_gap; DELETE FROM tuimeta_e2ee_gone`)
 	return err
+}
+
+// MaxGaps is how many gaps in the kept messages are remembered (newest).
+const MaxGaps = 16
+
+// addGap records that the kept messages stop at the newest of them and the
+// device registered at now starts afresh: the stretch between, if any.
+func (s *e2eeStore) addGap(ctx context.Context, now int64) error {
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO tuimeta_e2ee_gap (from_ms, to_ms)
+		SELECT max(ts), ? FROM tuimeta_e2ee_message WHERE kind = '' HAVING max(ts) IS NOT NULL AND max(ts) < ?`, now, now); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_gap WHERE rowid NOT IN (
+		SELECT rowid FROM tuimeta_e2ee_gap ORDER BY to_ms DESC LIMIT ?)`, MaxGaps)
+	return err
+}
+
+// gaps is every gap recorded, newest first.
+func (s *e2eeStore) gaps(ctx context.Context) ([]backupGap, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT from_ms, to_ms FROM tuimeta_e2ee_gap ORDER BY to_ms DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []backupGap
+	for rows.Next() {
+		var g backupGap
+		if err := rows.Scan(&g.from, &g.to); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// owner is the Facebook account whose messages are kept, 0 for a store no
+// build has recorded one in.
+func (s *e2eeStore) owner(ctx context.Context) (int64, error) {
+	var account int64
+	err := s.db.QueryRowContext(ctx, `SELECT account FROM tuimeta_e2ee_owner WHERE id = 1`).Scan(&account)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return account, err
+}
+
+// setOwner records whose messages are kept from now on.
+func (s *e2eeStore) setOwner(ctx context.Context, account int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO tuimeta_e2ee_owner (id, account) VALUES (1, ?)
+		ON CONFLICT (id) DO UPDATE SET account = excluded.account`, account)
+	return err
+}
+
+// deviceAccount is the account of the device the store has (whatsmeow's
+// own record of it), 0 with none.
+func (s *e2eeStore) deviceAccount(ctx context.Context) (int64, error) {
+	devs, err := s.container.GetAllDevices(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, d := range devs {
+		if d.ID != nil && d.ID.UserInt() != 0 {
+			return int64(d.ID.UserInt()), nil
+		}
+	}
+	return 0, nil
 }
 
 // dropDevices deletes every device in the store, before a new one is
@@ -214,7 +322,12 @@ const MaxStoredPerChat = 3000
 // put keeps m. An edit replaces its message's earlier edit, a reaction the
 // same person's earlier reaction to it, and a setting the chat's earlier
 // one, so what's kept of a message's changes stays bounded by the message.
+//
+// With no key this run, m is kept in memory only, but what it replaces
+// still goes (that needs no key), so an older change doesn't come back at
+// the next start.
 func (s *e2eeStore) put(ctx context.Context, m storedMessage) error {
+	app, isSealed, ok := s.payload(m)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -237,12 +350,16 @@ func (s *e2eeStore) put(ctx context.Context, m storedMessage) error {
 	if err != nil {
 		return err
 	}
+	if !ok {
+		return tx.Commit()
+	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO tuimeta_e2ee_message (chat, sender, id, ts, from_me, app, kind, target_sender, target_id, expires)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO tuimeta_e2ee_message (chat, sender, id, ts, from_me, app, kind, target_sender, target_id, expires, sealed)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (chat, sender, id) DO UPDATE SET ts=excluded.ts, from_me=excluded.from_me, app=excluded.app,
-			kind=excluded.kind, target_sender=excluded.target_sender, target_id=excluded.target_id, expires=excluded.expires`,
-		m.Chat, m.Sender, m.ID, m.TS.UnixMilli(), m.FromMe, m.App, m.Kind, m.TargetSender, m.TargetID, m.Expires); err != nil {
+			kind=excluded.kind, target_sender=excluded.target_sender, target_id=excluded.target_id, expires=excluded.expires,
+			sealed=excluded.sealed`,
+		m.Chat, m.Sender, m.ID, m.TS.UnixMilli(), m.FromMe, app, m.Kind, m.TargetSender, m.TargetID, m.Expires, isSealed); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -250,9 +367,13 @@ func (s *e2eeStore) put(ctx context.Context, m storedMessage) error {
 
 // update rewrites a kept row's payload, kind, target and expiry.
 func (s *e2eeStore) update(ctx context.Context, m storedMessage) error {
+	app, isSealed, ok := s.payload(m)
+	if !ok {
+		return nil
+	}
 	_, err := s.db.ExecContext(ctx, `
-		UPDATE tuimeta_e2ee_message SET app=?, kind=?, target_sender=?, target_id=?, expires=? WHERE chat=? AND sender=? AND id=?`,
-		m.App, m.Kind, m.TargetSender, m.TargetID, m.Expires, m.Chat, m.Sender, m.ID)
+		UPDATE tuimeta_e2ee_message SET app=?, sealed=?, kind=?, target_sender=?, target_id=?, expires=? WHERE chat=? AND sender=? AND id=?`,
+		app, isSealed, m.Kind, m.TargetSender, m.TargetID, m.Expires, m.Chat, m.Sender, m.ID)
 	return err
 }
 
@@ -308,8 +429,41 @@ func (s *e2eeStore) forgetChat(ctx context.Context, user string) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_read WHERE chat=?`, user); err != nil {
 		return err
 	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_gone WHERE chat=?`, user); err != nil {
+		return err
+	}
 	s.checkpoint(ctx)
 	return nil
+}
+
+// addGone records that the encrypted message netID of the chat whose JID's
+// user is user was unsent (or expired) here, so the backup doesn't bring it
+// back after a restart either; a chat keeps the newest maxGone.
+func (s *e2eeStore) addGone(ctx context.Context, user, netID string, at int64) error {
+	if _, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO tuimeta_e2ee_gone (chat, net_id, at) VALUES (?, ?, ?)`, user, netID, at); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_gone WHERE chat = ? AND net_id NOT IN (
+		SELECT net_id FROM tuimeta_e2ee_gone WHERE chat = ? ORDER BY at DESC LIMIT ?)`, user, user, maxGone)
+	return err
+}
+
+// gones is every chat's gone messages (by its JID's user), oldest first.
+func (s *e2eeStore) gones(ctx context.Context) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT chat, net_id FROM tuimeta_e2ee_gone ORDER BY at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]string{}
+	for rows.Next() {
+		var chat, id string
+		if err := rows.Scan(&chat, &id); err != nil {
+			return nil, err
+		}
+		out[chat] = append(out[chat], id)
+	}
+	return out, rows.Err()
 }
 
 // setRead records that the chat whose JID's user is user has been read up to
@@ -372,7 +526,7 @@ func (s *e2eeStore) prune(ctx context.Context) error {
 // pruneChat keeps the newest MaxStoredPerChat messages of one chat, and the
 // edits and reactions of those only. It runs after each message is kept, so
 // a chat's decrypted messages never pile up past the cap on disk (the store
-// isn't encrypted at rest).
+// is encrypted at rest only where there's a keychain).
 func (s *e2eeStore) pruneChat(ctx context.Context, chat string) error {
 	res, err := s.db.ExecContext(ctx, `
 		DELETE FROM tuimeta_e2ee_message WHERE chat=? AND kind='' AND rowid NOT IN (
@@ -388,24 +542,49 @@ func (s *e2eeStore) pruneChat(ctx context.Context, chat string) error {
 	return err
 }
 
-// all is every stored row, oldest first.
+// all is every stored row that can be read, oldest first. A sealed row is
+// skipped when there's no key this run (it stays for a run that has one),
+// and dropped when it doesn't open with the key: it was moved from another
+// row, or changed.
 func (s *e2eeStore) all(ctx context.Context) ([]storedMessage, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT chat, sender, id, ts, from_me, app, kind, target_sender, target_id, expires
+		SELECT rowid, chat, sender, id, ts, from_me, app, kind, target_sender, target_id, expires, sealed
 		FROM tuimeta_e2ee_message ORDER BY ts, rowid`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []storedMessage
+	var broken []int64
 	for rows.Next() {
 		var m storedMessage
-		var ts int64
-		if err := rows.Scan(&m.Chat, &m.Sender, &m.ID, &ts, &m.FromMe, &m.App, &m.Kind, &m.TargetSender, &m.TargetID, &m.Expires); err != nil {
+		var rowid, ts int64
+		var isSealed bool
+		if err := rows.Scan(&rowid, &m.Chat, &m.Sender, &m.ID, &ts, &m.FromMe, &m.App, &m.Kind, &m.TargetSender, &m.TargetID, &m.Expires, &isSealed); err != nil {
 			return nil, err
+		}
+		if isSealed {
+			if s.mode != storeSealed {
+				continue
+			}
+			app, err := s.box.Open(m.App, messageAAD(m.Chat, m.Sender, m.ID))
+			if err != nil {
+				broken = append(broken, rowid)
+				continue
+			}
+			m.App = app
 		}
 		m.TS = time.UnixMilli(ts)
 		out = append(out, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for _, rowid := range broken {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_message WHERE rowid = ?`, rowid); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
 }

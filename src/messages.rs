@@ -938,6 +938,10 @@ pub struct OpenChat {
     pub loading: Option<Page>,
     /// There's nothing older than the oldest loaded message.
     pub all_loaded: bool,
+    /// The encrypted backup opened while a page was on its way: what that
+    /// page says of the chat's start is stale, so older messages are asked
+    /// for again once it lands.
+    pub reopened: bool,
     /// The loaded messages reach the newest one, so new arrivals join them.
     pub at_newest: bool,
     /// Set with `r`; the next message sent answers this one.
@@ -964,6 +968,7 @@ impl OpenChat {
             scroll: None,
             loading: None,
             all_loaded: false,
+            reopened: false,
             at_newest: true,
             reply: None,
             editing: None,

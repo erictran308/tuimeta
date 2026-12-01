@@ -2,6 +2,26 @@
 
 Older versions' changes are in the git log.
 
+## Unreleased
+
+> [!NOTE]
+> **What tuimeta tells Meta, new in this release.** Each time tuimeta connects to Messenger, once its encrypted chats are up, it asks whether your account has a PIN backup, as facebook.com does to offer the PIN. Only when you type your PIN in `:restore` does it go to Meta (in an exchange that doesn't send the PIN itself, as facebook.com's), tuimeta is added to your backup's devices, and the backup is read as you scroll up. Nothing is ever uploaded to the backup.
+
+### Added
+
+- **Messenger's encrypted history, restored with your PIN.** `:restore` asks for the 6-digit PIN you set in Messenger, the one facebook.com asks for under "Chat history is missing". Once it's taken, an encrypted chat goes on past what tuimeta received, back through Messenger's backup, as you scroll up. Where tuimeta has a gap (Facebook logged its device out, and you logged in again later), the backup fills that too, first. Messages from the backup never count as unread, get no read receipts, and aren't kept on disk: they're read from the backup again next time. A wrong PIN says how many tries are left; Messenger locks the backup for good after a few, so tuimeta never tries again by itself. This takes both: rebuild tuimeta and its helper (protocol 11).
+- **Messenger's kept encrypted messages are encrypted on disk on macOS**, with a key kept in your login keychain ("tuimeta: Messenger's encrypted chats"), and so are the backup's keys. Copies of the data folder, and its backups, no longer show what those messages say. Messages an older tuimeta kept are encrypted at the first start. If the keychain is locked, macOS asks for your login password; if the key is deleted, the messages it encrypted are gone. If your default keychain can't be found (it's missing, isn't in Keychain Access's search list, or `HOME` points elsewhere), nothing is deleted: tuimeta says so, and keeps nothing new until it can find it again. Linux and Windows keep them as before, for now.
+
+### Fixed
+
+- **Messenger chats no longer turn read-only after an update from Facebook.** The new libraries changed how a chat says it can't be answered, and every chat Facebook sent a change for lost its composer. (This came with the library update below and never shipped.)
+- **Messenger's encrypted one-to-one chats show their person's full name and picture again.** Messenger now gives these chats a Facebook id of their own, and tuimeta took every such chat for a group. A group with no name is titled with each member's first word: for a Vietnamese name that's the surname alone, with no picture. Opening the chat made it a group again. Messages, read receipts and typing in such a chat went to a group address until someone wrote in it (to a group that doesn't exist, so a message sent then should have failed rather than reach anyone). Now a chat whose kind tuimeta can't tell yet isn't listed, and nothing goes to it, until Messenger says whose it is. This is the helper's: rebuild it (`cd helper && go build -o ~/.cargo/bin/tuimeta-helper .`).
+- **Messenger's encrypted messages stay when Facebook logs tuimeta's device out.** After a security check (a checkpoint), Facebook ends tuimeta's encrypted-chat device too, and the next login deleted every encrypted message tuimeta had kept, as if another account had logged in. Now they're kept under the account they belong to, and only logging in as another account (or `:logout`) clears them. Messages kept before this was fixed and already deleted don't come back. This is the helper's: rebuild it (`cd helper && go build -o ~/.cargo/bin/tuimeta-helper .`).
+
+### Changed
+
+- **The helper's libraries are up to date** (mautrix-meta and whatsmeow as of 2026-11-27), so it keeps up with what Meta changed in its protocols since early November. With no browser named at login (`TM_BROWSER`), tuimeta now says it's Chrome 157 on Linux instead of Chrome 141, as every mautrix-meta client does after this update. Messenger's encrypted-chat device no longer asks your other devices again for a message it couldn't decrypt (the old library did, against tuimeta's setting). On WhatsApp, status updates your contacts post now get the same delivery acknowledgement as messages (never a "viewed" one); tuimeta still never shows them.
+
 ## 0.7.1 (2026-11-21)
 
 ### Fixed

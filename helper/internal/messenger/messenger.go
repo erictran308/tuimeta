@@ -20,6 +20,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
+	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 
 	"github.com/erictran308/tuimeta/helper/internal/backend"
@@ -114,6 +115,44 @@ type Messenger struct {
 	waiters   map[int64][]chan struct{}
 	edits     map[string]chan string
 
+	// The encrypted backup (backup.go): the device that reads it (nil:
+	// none, or not open), counted by backupGen each time it changes; the
+	// account's backup as Messenger last described it; where it stands as
+	// last reported, with the wrong PINs Messenger still allows; the
+	// connection that asked about it (its gen + 1; 0: none); a restore going
+	// on; and, while a page
+	// of it is applied, where its attachments are (by object id). history
+	// stands in for Meta in tests.
+	backup      *securehistory.Device
+	backupGen   int
+	backupInfo  *securehistory.Backup
+	backupState proto.HistoryState
+	backupTries *int
+	backupAsked int
+	// restoring is the login (its life) a PIN is being checked for; nil:
+	// none. It's the login's, not the connection's: one PIN check at a time
+	// through reconnects, since each costs one of Messenger's few tries.
+	restoring   context.Context
+	backupPaths map[string]string
+	backupBatch bool // a page of the backup is being applied
+	// gaps are the stretches no device of tuimeta's was there for, newest
+	// first, as the store recorded them (noteGap).
+	gaps    []backupGap
+	history backupAPI
+	// storeKey is what the keychain gave for the encrypted chats' store this
+	// run (prepareStoreKey), until a logout; logouts counts those. keyMu
+	// lets one login at a time get it, so two never make a key each.
+	storeKey *storeKey
+	logouts  int
+	keyMu    sync.Mutex
+	// pageLocks let one page of a chat's backup be asked for at a time
+	// (pageLock); pagesAsked counts those on their way, any chat's.
+	pageLocks  map[int64]*sync.Mutex
+	pagesAsked int
+	// enrolled is a backup device added as a login was on its way, kept
+	// once its store opens (openStore).
+	enrolled *enrolled
+
 	// Asking Messenger who people are (askContact): those waiting their
 	// turn, when the latest lookups went out (kept across logins: the
 	// budget is the helper's), and the life the worker asking serves.
@@ -157,6 +196,12 @@ func (m *Messenger) reset() {
 	m.e2eeOK = false
 	m.self, m.selfName, m.selfAvatar = 0, "", ""
 	m.as = browser.Default()
+	// The store is read again for the next login, the backup's keys too.
+	m.backup, m.backupInfo, m.backupTries, m.backupState = nil, nil, nil, ""
+	m.enrolled = nil
+	m.pageLocks = nil
+	m.gaps = nil
+	m.backupGen++
 }
 
 func (m *Messenger) Network() proto.Network { return net }
@@ -239,6 +284,7 @@ func (m *Messenger) LoginCookies(ctx context.Context, c cookies.Set, as browser.
 	life := m.life
 	m.mu.Unlock()
 	m.d.Events.Account(net, proto.Connecting, 0, "", "")
+	m.prepareStoreKey(life)
 	ctx, cancel := context.WithTimeout(ctx, ConnectTimeout)
 	defer cancel()
 	stopLife := context.AfterFunc(life, cancel)
@@ -249,11 +295,23 @@ func (m *Messenger) LoginCookies(ctx context.Context, c cookies.Set, as browser.
 		// login, or a logout, mustn't disconnect or log out what replaced it.
 		m.mu.Lock()
 		current := m.life == life
+		var orphan *e2eeStore
+		fresh := false
 		if current {
 			m.teardownLocked()
 			m.reset()
+			// No session here: a store that holds nothing yet was made by
+			// getting its key for this login, and goes with it, key and
+			// all, as no logout ever would take it (dropUnused).
+			if m.sess == nil {
+				fresh = true
+				orphan, m.store, m.storeKey = m.store, nil, nil
+			}
 		}
 		m.mu.Unlock()
+		if fresh {
+			m.dropUnused(life, orphan)
+		}
 		if current {
 			m.d.Events.Account(net, proto.LoggedOut, 0, "", "")
 		}
@@ -267,6 +325,7 @@ var errReplaced = proto.Err(proto.Cancelled, "This login gave way to a newer one
 
 // connect is a resumed session's connection.
 func (m *Messenger) connect(life context.Context, l login) error {
+	m.prepareStoreKey(life)
 	ctx, cancel := context.WithTimeout(life, ConnectTimeout)
 	defer cancel()
 	return m.dial(ctx, life, l)
@@ -561,8 +620,14 @@ func (m *Messenger) Logout(ctx context.Context) error {
 	m.meta, m.msgx, m.e2ee, m.wa, m.store = nil, nil, nil, nil, nil
 	m.gen++
 	m.sess = nil
+	m.storeKey = nil
+	m.logouts++
 	m.reset()
 	m.mu.Unlock()
+	// The store's key goes from the keychain with the store: named now,
+	// deleted once everything else has gone, as a locked keychain asks for
+	// its password to delete too, which mustn't hold the rest up.
+	keyID := m.storeKeyID(store)
 
 	if meta != nil {
 		// A local logout only: disconnect, but never call facebook.com's own
@@ -586,6 +651,9 @@ func (m *Messenger) Logout(ctx context.Context) error {
 		hlog.Error("messenger: can't wipe session", hlog.Kind(err))
 	}
 	m.d.Events.Account(net, proto.LoggedOut, 0, "", "")
+	if keyID != "" {
+		forget(context.Background(), m.d.Keychain, keyID)
+	}
 	return nil
 }
 

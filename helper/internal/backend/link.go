@@ -27,6 +27,18 @@ type Linker interface {
 	CancelLink(attempt uint64)
 }
 
+// HistoryRestorer is a network whose encrypted chats' history is in a backup
+// locked with a PIN (Messenger). The server sends restore_history to it.
+type HistoryRestorer interface {
+	// RestoreHistory opens the backup with pin (six ASCII digits, checked by
+	// the server, which overwrites them once this returns: it must keep no
+	// copy), adds this device to it, and reports
+	// Events.EncryptedHistory(restored) before returning. Errors: not_found
+	// (no backup), wrong_pin, pin_locked, not_logged_in, bad_cookies,
+	// checkpoint, network, internal.
+	RestoreHistory(ctx context.Context, pin []byte) error
+}
+
 // Feeder is a network with a home feed (Instagram, Threads): the server
 // sends load_feed to it, one load at a time.
 type Feeder interface {

@@ -317,6 +317,9 @@ func (m *Messenger) visible(c *chat) bool {
 	case table.FOLDER, table.MONTAGE, table.COMMUNITY_FOLDER, table.COMMUNITY_CHANNEL_CATEGORY:
 		return false
 	}
+	if c.kindUnknown() {
+		return false
+	}
 	return c.known || len(c.msgs) > 0
 }
 
@@ -453,7 +456,7 @@ func (m *Messenger) recount(c *chat) {
 		n := 0
 		var lastAlbum int64
 		for _, msg := range all {
-			if msg.Outgoing || msg.Service != "" || ids.Millis(msg.ID) <= after {
+			if msg.Outgoing || msg.Service != "" || ids.Millis(msg.ID) <= after || m.fromBackup(c, msg.ID) {
 				continue
 			}
 			if msg.Album != 0 {
@@ -472,6 +475,20 @@ func (m *Messenger) recount(c *chat) {
 		n = max(n, c.serverSaid+count(c.serverAt))
 	}
 	c.unread = n
+}
+
+// fromBackup reports whether part id of c came from the encrypted backup,
+// which is history: it never counts as unread; m.mu is held.
+func (m *Messenger) fromBackup(c *chat, id int64) bool {
+	if !c.anyBackup {
+		return false
+	}
+	p, ok := m.d.Messages.Lookup(c.id, id)
+	if !ok {
+		return false
+	}
+	msg := c.msgs[baseNetID(p.NetID)]
+	return msg != nil && msg.fromBackup
 }
 
 // LoadChats sends the next chats, newest activity first, asking Messenger

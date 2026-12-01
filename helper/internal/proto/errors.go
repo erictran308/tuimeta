@@ -17,6 +17,10 @@ const (
 	Timeout       Code = "timeout"
 	Cancelled     Code = "cancelled"
 	Internal      Code = "internal"
+	// WrongPIN and PINLocked are restore_history's: the PIN wasn't the
+	// backup's, and no tries are left.
+	WrongPIN  Code = "wrong_pin"
+	PINLocked Code = "pin_locked"
 )
 
 // Error is an answer tuimeta can show: Message is one sentence a person can
@@ -49,6 +53,10 @@ var (
 func ErrLoggedOut(n Network) *Error {
 	return Err(NotLoggedIn, "Log in to "+n.Title()+" first.")
 }
+
+// HasBackup reports whether the network keeps its encrypted chats' history
+// in a backup locked with a PIN (restore_history): Messenger.
+func (n Network) HasBackup() bool { return n == Messenger }
 
 // Title is the network's name as people write it.
 func (n Network) Title() string {
