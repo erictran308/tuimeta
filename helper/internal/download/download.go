@@ -112,11 +112,45 @@ func (m *Manager) Remove(ref ids.FileRef) {
 	}
 }
 
+// DeleteKeys deletes the network's downloaded files with these keys from
+// disk, whatever name each was saved under. Their ids stay: they can be
+// downloaded again.
+func (m *Manager) DeleteKeys(n proto.Network, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	gone := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		gone[keyName(n, key)] = true
+	}
+	dir := filepath.Join(m.dir, string(n))
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var failed error
+	for _, e := range entries {
+		if name, _, _ := strings.Cut(e.Name(), "-"); !gone[name] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			failed = err
+		}
+	}
+	return failed
+}
+
+// keyName is what the name of the network's file with key starts with, up
+// to a hyphen.
+func keyName(n proto.Network, key string) string {
+	sum := sha256.Sum256([]byte(string(n) + "\x00" + key))
+	return hex.EncodeToString(sum[:10])
+}
+
 // Path is where the file is saved: named after its key's hash, so the same
 // content is found again next run, and its own name made safe.
 func (m *Manager) Path(ref ids.FileRef) string {
-	sum := sha256.Sum256([]byte(string(ref.Network) + "\x00" + ref.Key))
-	return filepath.Join(m.dir, string(ref.Network), hex.EncodeToString(sum[:10])+"-"+SafeName(ref.Name, ref.Mime))
+	return filepath.Join(m.dir, string(ref.Network), keyName(ref.Network, ref.Key)+"-"+SafeName(ref.Name, ref.Mime))
 }
 
 // places are where the file may be on disk: at Path, or for a picture, at

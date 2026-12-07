@@ -109,6 +109,7 @@ func (m *Messenger) openStore(gen int) {
 	var backup *securehistory.Device
 	var kept []storedMessage
 	var gaps []backupGap
+	readBack := false
 	if ours {
 		if err := st.setOwner(ctx, self); err != nil {
 			hlog.Error("messenger: can't record whose encrypted messages are kept", hlog.Kind(err))
@@ -127,6 +128,8 @@ func (m *Messenger) openStore(gen int) {
 		if kept, err = st.all(ctx); err != nil {
 			hlog.Error("messenger: can't read the encrypted chats' store", hlog.Kind(err))
 		}
+		// With no key, what's sealed isn't read.
+		readBack = err == nil && st.mode != storeNoKey
 	}
 	var reads map[string]int64
 	var gones map[string][]string
@@ -209,6 +212,9 @@ func (m *Messenger) openStore(gen int) {
 	// Disappearing messages whose time ran out while tuimeta wasn't
 	// running go before anything is shown, their downloads too.
 	m.expire()
+	if readBack {
+		m.deleteLeft(ctx)
+	}
 	m.flushDirty()
 	m.watch(st)
 	hlog.Info("messenger: encrypted messages read back", hlog.Int("count", int64(len(kept))))
@@ -285,19 +291,21 @@ func (m *Messenger) expire() {
 		netID string
 	}
 	var list []gone
+	var msgs []*message
 	for _, c := range m.chats {
 		for netID, msg := range c.msgs {
 			if msg.expires > 0 && msg.expires <= now {
 				list = append(list, gone{c, netID})
+				msgs = append(msgs, msg)
 			}
 		}
 	}
+	m.forgetFiles(msgs...)
 	for _, g := range list {
 		msg := g.c.msgs[g.netID]
 		if msg == nil {
 			continue
 		}
-		m.forgetFiles(msg)
 		if msg.wa != nil && msg.seenTimer != 0 && msg.sender != m.self {
 			// Its time was counted from when it was seen here: the
 			// backup's copy would start it again (startTimer), so that it
@@ -320,49 +328,114 @@ func (m *Messenger) expire() {
 	}
 }
 
-// fileIDs are msg's files, their stills and its link's picture.
+// fileIDs are msg's files, their stills and its link's picture, each once.
 func fileIDs(msg *message) []int32 {
 	var files []int32
+	add := func(id int32) {
+		// Media that can't be downloaded (view-once) has none.
+		if id != 0 && !slices.Contains(files, id) {
+			files = append(files, id)
+		}
+	}
 	for _, md := range msg.media {
-		files = append(files, md.FileID)
+		add(md.FileID)
 		if md.Thumbnail != nil {
-			files = append(files, md.Thumbnail.FileID)
+			add(md.Thumbnail.FileID)
 		}
 	}
 	if msg.preview != nil && msg.preview.Image != nil {
-		files = append(files, msg.preview.Image.FileID)
+		add(msg.preview.Image.FileID)
 	}
 	return files
 }
 
-// forgetFiles deletes what was downloaded of msg once msg is gone, and ends
-// what's being downloaded of it; m.mu is held. A file another message here
+// forgetFiles deletes what was downloaded of msgs, which are going, and ends
+// what's being downloaded of them; m.mu is held. A file another message here
 // still shows (a forward of the same photo, the same still) stays, and so
-// does its file id, as on WhatsApp.
-func (m *Messenger) forgetFiles(msg *message) {
-	if msg == nil || m.d.Downloads == nil {
+// does its file id, and is noted for later starts to delete (deleteLeft): the
+// other message may not be in the store (the backup's), or name the file
+// otherwise, and nothing would find it to delete then. Every message is gone
+// through once, so those that go together are given together; and it's
+// called before they're reported gone, or tuimeta, told, could ask for a
+// file again just before its download is ended.
+func (m *Messenger) forgetFiles(msgs ...*message) {
+	if m.d.Downloads == nil {
 		return
 	}
-	gone := map[int32]bool{}
-	for _, id := range fileIDs(msg) {
-		gone[id] = true
+	going := make(map[*message]bool, len(msgs))
+	gone := map[int32]bool{} // true: another message shows it
+	for _, msg := range msgs {
+		going[msg] = true
+		for _, id := range fileIDs(msg) {
+			gone[id] = false
+		}
 	}
 	if len(gone) == 0 {
 		return
 	}
 	for _, c := range m.chats {
 		for _, other := range c.msgs {
-			if other != msg {
-				for _, id := range fileIDs(other) {
-					delete(gone, id)
+			if going[other] {
+				continue
+			}
+			for _, id := range fileIDs(other) {
+				if _, ok := gone[id]; ok {
+					gone[id] = true
 				}
 			}
 		}
 	}
-	for id := range gone {
-		if ref, ok := m.d.Files.Get(id); ok {
+	var left []string
+	for id, shown := range gone {
+		ref, ok := m.d.Files.Get(id)
+		switch {
+		case !ok:
+		case shown:
+			left = append(left, ref.Key)
+		default:
 			m.d.Downloads.Remove(ref)
 		}
+	}
+	if len(left) == 0 || m.store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := m.store.addLeft(ctx, left); err != nil {
+		hlog.Error("messenger: can't keep which downloads were left", hlog.Kind(err))
+	}
+}
+
+// deleteLeft deletes the downloads forgetFiles left in earlier runs, but for
+// those a message read back still shows, which are looked at again next
+// time; m.mu is held. A message of the backup showing one has it downloaded
+// again. It's done once a run, before anything is shown: at a login after
+// that, tuimeta may be showing them.
+func (m *Messenger) deleteLeft(ctx context.Context) {
+	done := m.leftDeleted
+	m.leftDeleted = true
+	if done || m.d.Downloads == nil {
+		return
+	}
+	keys, err := m.store.left(ctx)
+	if err == nil && len(keys) > 0 {
+		shown := map[string]bool{}
+		for _, c := range m.chats {
+			for _, msg := range c.msgs {
+				for _, id := range fileIDs(msg) {
+					if ref, ok := m.d.Files.Get(id); ok {
+						shown[ref.Key] = true
+					}
+				}
+			}
+		}
+		keys = slices.DeleteFunc(keys, func(key string) bool { return shown[key] })
+		if err = m.d.Downloads.DeleteKeys(net, keys); err == nil {
+			err = m.store.dropLeft(ctx, keys)
+		}
+	}
+	if err != nil {
+		hlog.Error("messenger: can't delete downloads left behind", hlog.Kind(err))
 	}
 }
 
@@ -526,8 +599,16 @@ func (m *Messenger) replay(ctx context.Context, st *e2eeStore, s storedMessage) 
 // forgetKept deletes what the store kept of a chat that left the list
 // (deleted, a message request deleted, a group left), as the WhatsApp
 // backend does: else the next start would read it back as a chat, and a
-// deleted request as an ordinary one. m.mu is held.
+// deleted request as an ordinary one. What was downloaded of its encrypted
+// messages goes too. m.mu is held.
 func (m *Messenger) forgetKept(c *chat) {
+	var msgs []*message
+	for _, msg := range c.msgs {
+		if msg.wa != nil {
+			msgs = append(msgs, msg)
+		}
+	}
+	m.forgetFiles(msgs...)
 	if m.store == nil {
 		return
 	}
@@ -1289,10 +1370,17 @@ func (m *Messenger) waArrived(c *chat, msg *message) waApplied {
 		// in a message this device received is still that live message.
 		msg.fromBackup = true
 	}
+	if c.gone[msg.netID] {
+		// Unsent here before it could be read: its sender's device sends it
+		// again when asked to.
+		return waApplied{}
+	}
 	m.startTimer(c, msg)
 	if !m.replaying && msg.expires > 0 && msg.expires <= m.now().UnixMilli() {
-		// It has disappeared already. (One read back goes once all are,
-		// with what was downloaded of it.)
+		// It has disappeared already, and what was shown for it while it
+		// couldn't be read goes too. (One read back goes once all are, with
+		// what was downloaded of it.)
+		m.deleted(c, msg.netID)
 		return waApplied{}
 	}
 	if m.replaying {
@@ -1686,7 +1774,7 @@ func (m *Messenger) undecryptable(e *events.UndecryptableMessage) {
 		return
 	}
 	netID := waNetID(sender, e.Info.ID)
-	if c.msgs[netID] != nil {
+	if c.msgs[netID] != nil || c.gone[netID] {
 		return
 	}
 	fbid := int64(sender.UserInt())

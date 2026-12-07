@@ -39,6 +39,8 @@ func (d *downloads) Remove(ref ids.FileRef) {
 	d.mu.Unlock()
 }
 
+func (d *downloads) DeleteKeys(proto.Network, []string) error { return nil }
+
 func (d *downloads) Forget(proto.Network) error {
 	d.mu.Lock()
 	d.forgot++

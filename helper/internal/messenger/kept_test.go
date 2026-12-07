@@ -56,6 +56,15 @@ func (h *harness) kept() *e2eeStore {
 func (h *harness) restart(gen int) {
 	h.t.Helper()
 	h.m.mu.Lock()
+	h.m.leftDeleted = false
+	h.m.mu.Unlock()
+	h.loginAgain(gen)
+}
+
+// loginAgain is restart within a run.
+func (h *harness) loginAgain(gen int) {
+	h.t.Helper()
+	h.m.mu.Lock()
 	st := h.m.store
 	h.m.store = nil
 	h.m.storeKey = nil

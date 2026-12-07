@@ -865,14 +865,39 @@ func (m *Messenger) applyBackupPage(c *chat, list []*securehistory.DecryptedMess
 	// ones and this device's) comes as a late message too, which the app
 	// puts in its place if it shows that stretch. Below those, it comes in
 	// the answer that asked for it, and only there.
-	var shown, filled []*message
+	var shown, filled, gone []*message
+	// What tuimeta shows of the messages that go, by the ids it has for
+	// them: an album that couldn't be read was shown as one message, and
+	// gets others once it's read.
+	var lost []int64
+	// takeBack takes away a message that was here before the page, shown
+	// with ids, which the page says its sender unsent, as an unsend arriving
+	// does: it goes from the store too, and doesn't come back (its sender's
+	// device may send it again, asked to when it couldn't be read).
+	takeBack := func(msg *message, ids []int64) {
+		gone, lost = append(gone, msg), append(lost, ids...)
+		m.takenBack(c, msg.netID)
+		if m.store == nil || msg.wa == nil || msg.fromBackup {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := m.store.remove(ctx, msg.wa.chat.String(), msg.wa.sender.String(), msg.wa.id); err != nil {
+			hlog.Error("messenger: can't forget an unsent message", hlog.Kind(err))
+		}
+	}
 	now := m.now().UnixMilli()
 	for _, dm := range list {
-		evts := backupEvents(jid, m.self, dm)
+		evts, wasUnsent := backupEvents(jid, m.self, dm)
 		if len(evts) == 0 {
 			continue
 		}
-		if key, revoke, change := waChange(evts[0]); change {
+		netID := waNetID(evts[0].Info.Sender.ToNonAD(), evts[0].Info.ID)
+		key, revoke, change := waChange(evts[0])
+		if change && wasUnsent {
+			continue
+		}
+		if change {
 			// A change the backup files as a message of its own. Of a
 			// message this device has, it's no history: an unsend comes as
 			// one arriving does (reported, and gone from the store too, so
@@ -891,6 +916,16 @@ func (m *Messenger) applyBackupPage(c *chat, list []*securehistory.DecryptedMess
 				}
 				continue
 			}
+			if target != nil && revoke {
+				if m.unsentIn(evts[:1], target) {
+					ids := target.ids
+					if slices.Contains(shown, target) {
+						ids = nil // this page's: not shown yet
+					}
+					takeBack(target, ids)
+				}
+				continue
+			}
 			if target == nil && targetID != "" {
 				// Its message is on an older page, read after this one
 				// (the backup is read newest first): the change waits for
@@ -899,14 +934,20 @@ func (m *Messenger) applyBackupPage(c *chat, list []*securehistory.DecryptedMess
 				continue
 			}
 		}
-		netID := waNetID(evts[0].Info.Sender.ToNonAD(), evts[0].Info.ID)
 		// A message here already (where the backup overlaps what this
 		// device has) keeps what it shows: its changes come as they did.
-		// One unsent while here stays gone.
+		// One unsent while here stays gone, and one the page says was goes.
 		old := c.msgs[netID]
 		held := c.takeHeld(netID)
 		if (old != nil && !old.placeholder) || c.gone[netID] {
+			if old != nil && wasUnsent {
+				takeBack(old, old.ids)
+			}
 			continue
+		}
+		var was []int64
+		if old != nil {
+			was = old.ids
 		}
 		for _, evt := range evts {
 			m.applyWA(evt)
@@ -915,10 +956,16 @@ func (m *Messenger) applyBackupPage(c *chat, list []*securehistory.DecryptedMess
 		if msg == nil {
 			continue
 		}
-		// What the backup filed apart of it, read before it.
-		if m.unsentIn(held, msg) {
-			m.forgetFiles(msg)
-			m.deleted(c, netID)
+		// Unsent, as it or what the backup filed apart of it, read before
+		// it, says: it was read for what was downloaded of it, in an earlier
+		// run too.
+		if wasUnsent || m.unsentIn(held, msg) {
+			if old != nil {
+				takeBack(msg, was)
+			} else {
+				gone = append(gone, msg)
+				m.deleted(c, netID)
+			}
 			continue
 		}
 		for _, evt := range held {
@@ -927,14 +974,19 @@ func (m *Messenger) applyBackupPage(c *chat, list []*securehistory.DecryptedMess
 			}
 		}
 		if msg.expires > 0 && msg.expires <= now {
-			m.forgetFiles(msg)
-			m.deleted(c, msg.netID)
+			gone, lost = append(gone, msg), append(lost, was...)
+			m.deleted(c, netID)
 			continue
 		}
 		if old != nil {
 			// One this device received but couldn't read, which the
 			// backup's copy reads: still the live message it was (unread,
 			// owed a receipt), now shown as it is.
+			for _, id := range was {
+				if !slices.Contains(msg.ids, id) {
+					lost = append(lost, id)
+				}
+			}
 			filled = append(filled, msg)
 			continue
 		}
@@ -945,6 +997,10 @@ func (m *Messenger) applyBackupPage(c *chat, list []*securehistory.DecryptedMess
 		shown = append(shown, msg)
 	}
 	m.replaying, m.backupPaths, m.backupBatch = wasReplaying, nil, false
+	m.forgetFiles(gone...)
+	if !m.replaying {
+		m.d.Events.MessageDeleted(c.id, lost)
+	}
 	for _, msg := range filled {
 		if c.msgs[msg.netID] == msg {
 			m.changed(c, msg)
@@ -980,16 +1036,17 @@ func backupTime(dm *securehistory.DecryptedMessage) int64 {
 
 // backupEvents is a message of the backup as whatsmeow would have delivered
 // it, then its edits and reactions, oldest first, as the connector reads
-// them; none when it isn't a message the chat can show.
-func backupEvents(chat waTypes.JID, self int64, dm *securehistory.DecryptedMessage) []*events.FBMessage {
+// them; none when it isn't a message the chat can show. wasUnsent is whether
+// its sender took it back: then it's only the message.
+func backupEvents(chat waTypes.JID, self int64, dm *securehistory.DecryptedMessage) (out []*events.FBMessage, wasUnsent bool) {
 	if dm == nil || dm.Message == nil {
-		return nil
+		return nil, false
 	}
 	parent := backupEvent(chat, self, dm.Message.Message, dm.Message.TimestampMS)
 	if parent == nil {
-		return nil
+		return nil, false
 	}
-	out := []*events.FBMessage{parent}
+	out = []*events.FBMessage{parent}
 	parentID := dm.Message.Message.GetMetadata().GetMessageID()
 	type sup struct {
 		key string
@@ -1013,12 +1070,12 @@ func backupEvents(chat waTypes.JID, self int64, dm *securehistory.DecryptedMessa
 		case unsent(evt, parentID, parent.Info.Sender):
 			// A message its sender took back isn't shown, as it wouldn't
 			// be had the unsend arrived here.
-			return nil
+			return out[:1], true
 		case changes(evt, parentID, parent.Info.Sender):
 			out = append(out, evt)
 		}
 	}
-	return out
+	return out, false
 }
 
 // changes reports whether evt, filed in the backup with the message

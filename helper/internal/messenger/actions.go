@@ -640,6 +640,10 @@ func (m *Messenger) Delete(ctx context.Context, ref backend.MessageRef) error {
 		var st *e2eeStore
 		m.locked(func() {
 			ref = msg.wa
+			// As it is now: it may have been decrypted meanwhile.
+			if now := c.msgs[msg.netID]; now != nil {
+				m.forgetFiles(now)
+			}
 			m.takenBack(c, msg.netID)
 			st = m.store
 		})

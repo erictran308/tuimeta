@@ -160,8 +160,10 @@ type Deps struct {
 }
 
 // Downloads is what a backend may do with downloaded files: delete one
-// whose message is gone, or all of the network's.
+// whose message is gone (Remove), ones that can be downloaded again
+// (DeleteKeys), or all of the network's (Forget).
 type Downloads interface {
 	Remove(ref ids.FileRef)
+	DeleteKeys(n proto.Network, keys []string) error
 	Forget(n proto.Network) error
 }

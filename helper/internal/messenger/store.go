@@ -122,6 +122,9 @@ func (s *e2eeStore) upgrade(ctx context.Context) error {
 			at     INTEGER NOT NULL,
 			PRIMARY KEY (chat, net_id)
 		);
+		CREATE TABLE IF NOT EXISTS tuimeta_e2ee_left (
+			key TEXT NOT NULL PRIMARY KEY
+		);
 	`); err != nil {
 		return err
 	}
@@ -180,7 +183,8 @@ func (s *e2eeStore) upgrade(ctx context.Context) error {
 func (s *e2eeStore) Close() error { return s.db.Close() }
 
 // clear forgets every kept message, read point and the backup's keys
-// (another account's, or none's).
+// (another account's, or none's). Which downloads were left (addLeft) stays:
+// they're still to be deleted.
 func (s *e2eeStore) clear(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_message; DELETE FROM tuimeta_e2ee_read; DELETE FROM tuimeta_e2ee_backup; DELETE FROM tuimeta_e2ee_gap; DELETE FROM tuimeta_e2ee_gone`)
 	return err
@@ -393,6 +397,55 @@ func (s *e2eeStore) remove(ctx context.Context, chat, sender, id string) error {
 	}
 	s.checkpoint(ctx)
 	return nil
+}
+
+// addLeft records the keys of downloads left when their message went, as
+// another message showed them: they go at a later start (deleteLeft).
+func (s *e2eeStore) addLeft(ctx context.Context, keys []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, key := range keys {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tuimeta_e2ee_left (key) VALUES (?)`, key); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// left are the keys addLeft recorded.
+func (s *e2eeStore) left(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key FROM tuimeta_e2ee_left`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out = append(out, key)
+	}
+	return out, rows.Err()
+}
+
+// dropLeft forgets keys, once they're deleted.
+func (s *e2eeStore) dropLeft(ctx context.Context, keys []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, key := range keys {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tuimeta_e2ee_left WHERE key = ?`, key); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // setExpires records when a kept message disappears (unix ms).

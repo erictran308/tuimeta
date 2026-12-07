@@ -384,8 +384,11 @@ read here would count as unread again at the next start. A message
 unsent goes with its edit, its reactions and what was downloaded of it, and
 the write-ahead log is emptied into the database file; a chat that leaves
 the list (deleted, a message request deleted, a group left) has what's kept
-of it deleted. Nothing that could fetch a view-once photo or video is kept,
-and a quote's copy of the message it answers only if that's text.
+and downloaded of its encrypted messages deleted. A file another message
+here still shows, like a forward of the same photo, stays, and goes at a
+later start once no message in `e2ee.db` shows it (one of the backup's has
+it downloaded again). Nothing that could fetch a view-once photo or video is
+kept, and a quote's copy of the message it answers only if that's text.
 Disappearing messages go when their sender's timer says (from when they were
 sent, or, for a timer that starts once they're seen, from when the chat is
 read here), from tuimeta, `e2ee.db` and the downloads, looked for at start

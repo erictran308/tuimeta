@@ -145,6 +145,9 @@ type Messenger struct {
 	storeKey *storeKey
 	logouts  int
 	keyMu    sync.Mutex
+	// leftDeleted is whether the downloads earlier runs left were deleted
+	// this run (deleteLeft).
+	leftDeleted bool
 	// pageLocks let one page of a chat's backup be asked for at a time
 	// (pageLock); pagesAsked counts those on their way, any chat's.
 	pageLocks  map[int64]*sync.Mutex

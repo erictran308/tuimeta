@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,9 +106,39 @@ func TestAPNGSentAsJPEGIsSavedAsPNGAndFoundAgain(t *testing.T) {
 	}
 
 	ref, _ := files.Get(id)
+	other := filepath.Join(filepath.Dir(*done.Path), keyName(ref.Network, "another")+"-preview.png")
+	renamed := filepath.Join(filepath.Dir(*done.Path), keyName(ref.Network, ref.Key)+"-named-otherwise.png")
+	for _, path := range []string{other, renamed} {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.DeleteKeys(ref.Network, []string{ref.Key}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{*done.Path, renamed} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("not deleted: %s, %v", path, err)
+		}
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("another file was deleted: %v", err)
+	}
+	// Its download is done once its job is gone too, just after it says so.
+	for m.busy(id) {
+		time.Sleep(time.Millisecond)
+	}
+	rec.reset()
+	if err := m.Download(id, proto.High); err != nil {
+		t.Fatalf("deleted, it can't be downloaded again: %v", err)
+	}
+	rec.wait(t, id, func(f proto.File) bool { return f.Done })
 	m.Remove(ref)
 	if _, err := os.Stat(*done.Path); !os.IsNotExist(err) {
 		t.Errorf("not removed: %v", err)
+	}
+	if err := m.Download(id, proto.High); err == nil {
+		t.Error("removed, it can be downloaded again")
 	}
 }
 
@@ -120,6 +151,19 @@ func (r *recorder) emit(f proto.File) {
 	r.mu.Lock()
 	r.events = append(r.events, f)
 	r.mu.Unlock()
+}
+
+func (r *recorder) reset() {
+	r.mu.Lock()
+	r.events = nil
+	r.mu.Unlock()
+}
+
+// busy is whether a file's download is queued or under way.
+func (m *Manager) busy(id int32) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.jobs[id] != nil
 }
 
 func (r *recorder) wait(t *testing.T, id int32, done func(proto.File) bool) proto.File {
