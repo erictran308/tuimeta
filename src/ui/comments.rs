@@ -1,5 +1,6 @@
-//! The comments pane, beside the post they're on: each comment's author and
-//! when, what they wrote, its photos and videos (a Threads reply's), then
+//! The comments pane, beside the post they're on: that post's author and
+//! caption (Instagram's), kept at the top; then each comment's author and
+//! when, what they wrote, its photos and videos (a Threads reply's), and
 //! its likes and replies; replies indented under their comment. The
 //! selected comment has a bar down its left and all of its text. The post
 //! stays in view on the pane's left, its video playing; a comment's video
@@ -16,7 +17,7 @@ use ratatui::widgets::Paragraph;
 use ratatui_image::FontSize;
 use unicode_width::UnicodeWidthStr;
 
-use super::feed::{HEART, PLAY, VERIFIED, ago, count, draw_still, seek_bar};
+use super::feed::{self, HEART, PLAY, VERIFIED, ago, count, draw_still, seek_bar};
 use super::threads::{row_lines, row_of};
 use super::{border, bordered, truncate};
 use crate::comments::{Comment, Comments};
@@ -112,35 +113,47 @@ pub fn draw(
         .border_style(border(focused, colors));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if comments.rows.is_empty() {
-        let what = match (&comments.error, comments.loading.is_some()) {
-            (_, true) => "Loading the comments…".to_string(),
-            (Some(why), _) => why.clone(),
-            (None, false) => "No comments yet".to_string(),
-        };
-        let middle = Rect {
-            y: inner.y + inner.height / 2,
-            height: 1.min(inner.height),
-            ..inner
-        };
-        frame.render_widget(
-            Line::from(truncate(&what, inner.width.into()))
-                .fg(colors.muted)
-                .centered(),
-            middle,
-        );
-        return None;
-    }
+    let now = Local::now().timestamp();
+    // With no comments, what's said instead: on rows the post leaves it.
+    let what = comments.what().to_lowercase();
+    let none: Vec<String> = match (comments.rows.is_empty(), &comments.error) {
+        (false, _) => vec![],
+        _ if comments.loading.is_some() => vec![format!("Loading the {what}…")],
+        (_, Some(why)) if focused => vec![why.clone(), "r tries again".into()],
+        (_, Some(why)) => vec![why.clone()],
+        (_, None) => vec![format!("No {what} yet")],
+    };
     // A bar and a space on the left, a space on the right.
     let shape = Shape {
         width: usize::from(inner.width.saturating_sub(BAR + 1)),
         font: images.font_size(),
-        now: Local::now().timestamp(),
+        now,
         playing,
     };
     let lay = |comments: &Comments, i: usize| layout(comments, i, &shape, colors);
+    comments.selected = comments.selected.min(comments.rows.len().saturating_sub(1));
+    // The post's first lines give way to a long comment under the cursor.
+    let mut selected = None;
+    if comments.post.is_some() && !comments.on_post && !comments.rows.is_empty() {
+        selected = Some(lay(comments, comments.selected));
+    }
+    let below = selected.as_ref().map_or(none.len(), |s| s.lines.len());
+    let inner = draw_post(frame, inner, comments, focused, below, now, colors);
+    if comments.rows.is_empty() {
+        let rows = none.len() as u16;
+        let middle = Rect {
+            y: inner.y + inner.height.saturating_sub(rows) / 2,
+            height: rows.min(inner.height),
+            ..inner
+        };
+        let lines: Vec<Line> = none
+            .iter()
+            .map(|said| Line::from(truncate(said, inner.width.into())))
+            .collect();
+        frame.render_widget(Paragraph::new(lines).fg(colors.muted).centered(), middle);
+        return None;
+    }
     let height = usize::from(inner.height);
-    comments.selected = comments.selected.min(comments.rows.len() - 1);
     comments.top = comments.top.min(comments.selected);
     // The selected comment in view, all of it if it fits: `top` goes down
     // until the comments from it to the selected one fit. Each is laid out
@@ -149,7 +162,7 @@ pub fn draw(
     let mut used = 0;
     let mut first = comments.selected;
     loop {
-        let drawn = lay(comments, first);
+        let drawn = selected.take().unwrap_or_else(|| lay(comments, first));
         used += drawn.lines.len();
         if used > height && first < comments.selected {
             first += 1;
@@ -228,6 +241,80 @@ pub fn draw(
     video_box
 }
 
+/// Draws the post the comments are on at the top of `area`, with a line
+/// under it: who posted it and what it says, all of it while the cursor's
+/// on it, else its first lines. Returns the rest of `area`, the comments',
+/// of `below` rows at least.
+fn draw_post(
+    frame: &mut Frame,
+    area: Rect,
+    comments: &mut Comments,
+    focused: bool,
+    below: usize,
+    now: i64,
+    colors: &Colors,
+) -> Rect {
+    let Some(post) = &comments.post else {
+        return area;
+    };
+    let height = usize::from(area.height);
+    // Not over a third of the pane while the comments are being read, and
+    // nothing in a pane with no room to spare. Its author and the line under
+    // it take two rows.
+    let max = match comments.on_post {
+        true => usize::MAX,
+        false => TEXT_LINES
+            .min((height / 3).saturating_sub(2))
+            .min(height.saturating_sub(below + 2)),
+    };
+    if max == 0 {
+        return area;
+    }
+    let bar = match comments.on_post {
+        true => Span::from("▌ ").fg(colors.accent),
+        false => Span::from("  "),
+    };
+    let width = usize::from(area.width.saturating_sub(BAR + 1)).max(1);
+    let mut lines = vec![feed::header(post, bar.clone(), width, now, colors)];
+    lines.extend(
+        text_lines(&post.caption, width, max)
+            .into_iter()
+            .map(|text| Line::from(vec![bar.clone(), Span::from(text).fg(colors.fg)])),
+    );
+    // The line under it has a row of its own.
+    let room = height.saturating_sub(1 + below);
+    comments.post_last = lines.len().saturating_sub(room);
+    comments.post_top = comments.post_top.min(comments.post_last);
+    lines.drain(..comments.post_top);
+    lines.truncate(room);
+    let label = match (comments.post_top < comments.post_last, focused) {
+        (true, true) => " ↓ j reads on ",
+        // With the keys elsewhere, `j` does something else.
+        (true, false) => " ↓ ",
+        // All of the pane is the post's.
+        _ if lines.len() + 1 >= height && !comments.rows.is_empty() => " ↓ comments ",
+        _ => "",
+    };
+    let rule = usize::from(area.width).saturating_sub(label.width());
+    let side = |n: usize| Span::from("─".repeat(n)).fg(colors.border);
+    lines.push(Line::from(vec![
+        side(rule / 2),
+        Span::from(label).fg(colors.subtle),
+        side(rule - rule / 2),
+    ]));
+    let taken = (lines.len() as u16).min(area.height);
+    let top = Rect {
+        height: taken,
+        ..area
+    };
+    frame.render_widget(Paragraph::new(lines), top);
+    Rect {
+        y: area.y + taken,
+        height: area.height - taken,
+        ..area
+    }
+}
+
 /// What every comment of a frame is drawn in.
 struct Shape {
     /// Columns right of the bar.
@@ -258,7 +345,7 @@ struct Picture {
 /// side, its likes and replies, and a blank line.
 fn layout(comments: &Comments, i: usize, shape: &Shape, colors: &Colors) -> Drawn {
     let comment = &comments.rows[i];
-    let selected = i == comments.selected;
+    let selected = i == comments.selected && !comments.on_post;
     let bar = match selected {
         true => Span::from("▌ ").fg(colors.accent),
         false => Span::from("  "),
@@ -597,6 +684,162 @@ mod tests {
         let area = video_box.expect("its box");
         let under = &rows[usize::from(area.bottom())];
         assert!(under.contains("0:05"), "{under:?}");
+    }
+
+    /// The pane of a post with this caption, and eight comments on it.
+    fn under_a_post(caption: &str) -> Comments {
+        let post = crate::feed::tests::post(5, serde_json::json!({"caption": caption}));
+        let mut comments = Comments::new(5, "alice.example").under(&(&post).into());
+        let load = comments.start_load(None, false).unwrap();
+        let page = (1..=8)
+            .map(|id| comment(id, serde_json::json!({"text": format!("words of {id}")})))
+            .collect();
+        comments.on_page(load, Ok((page, false)));
+        comments
+    }
+
+    #[test]
+    fn the_post_shows_whole_at_the_top_then_its_first_lines_over_the_comments() {
+        let lines: Vec<String> = (1..=12).map(|n| format!("line {n}.")).collect();
+        let mut comments = under_a_post(&lines.join("\n"));
+        let at = |rows: &[String], text: &str| rows.iter().position(|r| r.contains(text));
+        let shown = rows(&mut comments);
+        assert!(shown[1].contains("▌ Alice Example @alice.example · "));
+        assert!(shown[2].contains("▌ line 1."), "{shown:#?}");
+        assert!(shown[13].contains("▌ line 12."), "{shown:#?}");
+        assert!(shown[14].contains("│────"), "{shown:#?}");
+        assert!(shown[15].contains("  sam.climbs"), "no bar: {shown:#?}");
+        // On to the comments: its first lines stay, however far down.
+        comments.move_cursor(1);
+        let shown = rows(&mut comments);
+        assert!(shown[1].contains("  Alice Example"), "{shown:#?}");
+        assert!(shown[5].contains("line 4.…"), "{shown:#?}");
+        assert!(shown[6].contains("│────"), "{shown:#?}");
+        assert!(shown[7].contains("▌ sam.climbs"), "{shown:#?}");
+        comments.move_cursor(isize::MAX);
+        let shown = rows(&mut comments);
+        assert!(shown[2].contains("line 1.") && shown[6].contains("│────"));
+        assert!(at(&shown, "words of 8").is_some(), "{shown:#?}");
+        assert!(at(&shown, "words of 1").is_none(), "{shown:#?}");
+    }
+
+    #[test]
+    fn a_post_taller_than_the_pane_is_read_to_its_end() {
+        let lines: Vec<String> = (1..=40).map(|n| format!("line {n}.")).collect();
+        let mut comments = under_a_post(&lines.join("\n"));
+        let shown = rows(&mut comments);
+        assert!(shown[28].contains("↓ j reads on"), "{shown:#?}");
+        // 28 rows in the border, one of them the line's: 41 rows of post.
+        assert_eq!(comments.post_last, 14);
+        for _ in 0..14 {
+            comments.move_cursor(1);
+        }
+        let shown = rows(&mut comments);
+        assert!(shown[27].contains("line 40."), "{shown:#?}");
+        assert!(shown[28].contains("─ ↓ comments ─"), "{shown:#?}");
+        comments.move_cursor(1);
+        let shown = rows(&mut comments);
+        assert!(shown[7].contains("▌ sam.climbs"), "{shown:#?}");
+        // One `k` too many is its end, not its start.
+        comments.move_cursor(-1);
+        let shown = rows(&mut comments);
+        assert!(shown[27].contains("▌ line 40."), "{shown:#?}");
+        assert_eq!(comments.post_top, 14);
+    }
+
+    #[test]
+    fn the_posts_first_lines_give_way_to_a_long_comment_under_the_cursor() {
+        let lines = |n: usize| (1..=n).map(|n| format!("line {n}.\n")).collect::<String>();
+        // 28 rows in the border: its author, its text, its counts and a blank
+        // one are three more than its text.
+        for (text, post) in [(19, 6), (20, 5), (22, 3), (23, 0), (25, 0)] {
+            let mut comments = under_a_post("one\ntwo\nthree\nfour\nfive");
+            comments.rows[0].text = lines(text);
+            comments.move_cursor(1);
+            let shown = rows(&mut comments);
+            assert!(shown[1 + post].contains("▌ sam.climbs"), "{shown:#?}");
+            let last = format!("▌ line {text}.");
+            assert!(shown[1 + post + text].contains(&last), "{shown:#?}");
+        }
+    }
+
+    #[test]
+    fn threads_replies_are_called_replies() {
+        let mut comments = Comments::new(5, "alice.example").of_replies();
+        assert!(
+            rows(&mut comments)
+                .iter()
+                .any(|r| r.contains("No replies yet"))
+        );
+        comments.start_load(None, false).unwrap();
+        let shown = rows(&mut comments);
+        assert!(shown.iter().any(|r| r.contains("Loading the replies…")));
+    }
+
+    #[test]
+    fn a_suggested_posts_author_isnt_cut_for_saying_so() {
+        let post = crate::feed::tests::post(5, serde_json::json!({"suggested": true}));
+        let mut comments = Comments::new(5, "alice.example").under(&(&post).into());
+        let top = &rows(&mut comments)[1];
+        assert!(top.contains("Alice Example") && !top.contains("Suggested"));
+    }
+
+    #[test]
+    fn a_post_taller_than_the_pane_leaves_room_to_say_there_are_no_comments() {
+        let lines: Vec<String> = (1..=40).map(|n| format!("line {n}.")).collect();
+        let post = crate::feed::tests::post(5, serde_json::json!({"caption": lines.join("\n")}));
+        let mut comments = Comments::new(5, "alice.example").under(&(&post).into());
+        let load = comments.start_load(None, false).unwrap();
+        assert!(rows(&mut comments)[28].contains("Loading the comments…"));
+        comments.on_page(load, Err("Instagram says slow down.".into()));
+        let shown = rows(&mut comments);
+        assert!(shown[27].contains("says slow down."), "{shown:#?}");
+        assert!(shown[28].contains("r tries again"), "{shown:#?}");
+        let load = comments.start_load(None, false).unwrap();
+        comments.on_page(load, Ok((vec![], false)));
+        assert!(rows(&mut comments)[28].contains("No comments yet"));
+        comments.move_cursor(isize::MAX - 1);
+        let shown = rows(&mut comments);
+        assert!(shown[26].contains("line 40."), "{shown:#?}");
+    }
+
+    #[test]
+    fn the_post_takes_no_room_from_comments_in_a_pane_too_short_for_both() {
+        use ratatui_image::picker::Picker;
+        for height in 0..14 {
+            let mut images = Images::new(
+                Picker::halfblocks(),
+                tokio::sync::mpsc::unbounded_channel().0,
+            );
+            let mut comments = under_a_post("one\ntwo\nthree");
+            let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+            for on_post in [true, false] {
+                if !on_post {
+                    comments.move_cursor(isize::MAX);
+                    comments.move_cursor(1 - comments.rows.len() as isize);
+                }
+                assert_eq!(comments.on_post, on_post);
+                terminal
+                    .draw(|f| {
+                        let view = View {
+                            comments: &mut comments,
+                            focused: true,
+                            covered: false,
+                            playing: None,
+                            progress: None,
+                        };
+                        let area = Rect::new(0, 0, 40, height);
+                        draw(f, area, view, &mut images, &Colors::default());
+                    })
+                    .unwrap();
+            }
+            // Eight rows in the border: all for the comments.
+            if height == 10 {
+                let buf = terminal.backend().buffer();
+                let first: String = (0..40).map(|x| buf[(x, 1)].symbol()).collect();
+                assert!(first.contains("▌ sam.climbs"), "{first}");
+            }
+        }
     }
 
     #[test]

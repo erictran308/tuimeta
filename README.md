@@ -140,7 +140,7 @@ The status bar lists the keys for wherever you are, and `?` lists them all.
 | | `o` / `y` | Open the post on instagram.com or threads.com / copy its link, its text, its other links or its photo (asking which when there are several) |
 | | `r` | Reload, for the newest posts |
 | | `:following` / `:for-you` | Threads: Following (only the accounts you follow), or For you again |
-| | `c` | The post's comments (Threads' replies), in a pane beside it while its video plays on (`Enter` shows a comment's replies or opens its photo or video, asking which when it has both, `v` a reply's photo or video, `[` / `]` its others, `y` copies one, `h` / `l` go between post and comments, `Esc` closes) |
+| | `c` | The post's whole caption and comments (Threads: its replies), in a pane beside it while its video plays on (`Enter` shows a comment's replies or opens its photo or video, asking which when it has both, `v` a reply's photo or video, `[` / `]` its others, `y` copies one, `h` / `l` go between post and comments, `Esc` closes) |
 | | `Esc` | On a post a link opened: on to the feed, or back to the one it was opened from (`Ctrl-o` goes back to the chat) |
 | Writing | `Enter` | Send |
 | | `Alt-Enter` / `Ctrl-j` | New line |
@@ -151,9 +151,9 @@ The status bar lists the keys for wherever you are, and `?` lists them all.
 
 When you're logged in to Instagram, the first row of its chats (of every chat, if Instagram is your only network) is **Feed**. `Enter` opens your home feed where a chat would open: what instagram.com shows you, in its order, a page at a time as you move down.
 
-- **Posts** show who posted and when, the photo or the video's cover, a carousel's position (`2/3 ●○○`), likes, comments and the caption. Posts are at most 60 columns wide, as instagram.com's feed is a narrow column, so a wide window shows more of them rather than bigger ones. `[` and `]` go through a carousel, and `Enter` on a photo shows it as big as the window allows (`h` / `l` then go through every photo of the feed).
+- **Posts** show who posted and when, the photo or the video's cover, a carousel's position (`2/3 ●○○`), likes, comments and the caption, as much of it as fits for the selected post. Posts are at most 60 columns wide, as instagram.com's feed is a narrow column, so a wide window shows more of them rather than bigger ones. `[` and `]` go through a carousel, and `Enter` on a photo shows it as big as the window allows (`h` / `l` then go through every photo of the feed).
 - **Suggested posts**, the ones Instagram mixes in from accounts you don't follow, show too, marked "Suggested for you". Ads are left out.
-- **Comments**: `c` opens the post's comments in a pane on its right, its video playing on beside them. `j` / `k` move through them, `Enter` on a comment shows its replies under it (or hides them), `y` copies one, `h` goes back to the post and `l` over again, and `c` or `Esc` closes them.
+- **Comments**: `c` opens the post's comments in a pane on its right, its video playing on beside them. The post's whole caption comes first, and its first lines stay at the top as you go on to the comments (`gg` goes back to all of it). `j` / `k` move through them, `Enter` on a comment shows its replies under it (or hides them), `y` copies one, `r` asks again when none of them loaded, `h` goes back to the post and `l` over again, and `c` or `Esc` closes them.
 - **Only looking, for now.** Nothing in tuimeta likes, comments, follows or saves. `o` opens the post on instagram.com to do that, and `y` copies its link.
 - **Nothing about what you look at goes to Instagram:** the feed is asked for a page at a time, without the "seen" and viewing reports Instagram's own apps send, and comments are only read. Videos and photos download from Instagram's servers like any other file, when you open them.
 

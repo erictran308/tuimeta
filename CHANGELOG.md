@@ -2,6 +2,17 @@
 
 Older versions' changes are in the git log.
 
+## Unreleased
+
+### Added
+
+- **An Instagram post's whole caption is at the top of its comments (`c`)**, where the cursor starts: `j` reads on, if it's longer than the pane, and then goes to the comments, over which the caption's first lines stay. `gg` goes back to all of it. `Enter`, `[` / `]` and `y` there are about the post.
+
+### Fixed
+
+- **An Instagram post's caption is no longer cut off by the bottom of the window.** A tall photo took the room of all but two of its lines. Now a photo leaves room for up to eight, though it keeps at least half the window, and the selected post shows as much of its caption as fits, ending with `…` if there's more.
+- **When none of a post's comments loaded, `r` asks for them again.** Moving the cursor said "No comments yet" instead, and only closing and opening them again asked.
+
 ## 0.10.0 (2026-12-07)
 
 ### Added

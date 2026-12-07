@@ -5671,13 +5671,16 @@ impl App {
     }
 
     /// `h` / `l` in the viewer over the feed: the photo before or after,
-    /// through the carousels and the posts, loading more past the last.
+    /// through the carousels and the posts, loading more past the last. Over
+    /// the comments pane, only through the post they're on: another's would
+    /// close it.
     fn view_next_feed_photo(&mut self, post_id: i64, file_id: i32, newer: bool) {
+        let alone = self.comments.is_some() && self.comments_focus;
         let Some(feed) = self.feed.as_mut() else {
             return;
         };
         let (before, network) = (feed.selected, feed.network);
-        match feed.next_photo(post_id, file_id, newer) {
+        match feed.next_photo(post_id, file_id, newer, alone) {
             Some((post_id, item)) => {
                 if feed.selected != before {
                     self.stop_video();
@@ -5688,6 +5691,7 @@ impl App {
                 }
                 self.load_more_feed();
             }
+            None if newer && alone => self.status = Some("No more photos in this post".into()),
             None if newer && feed.has_more => {
                 self.status = Some("Loading more posts…".into());
                 // To the last post, which asks again for what's after it.
@@ -5749,9 +5753,10 @@ impl App {
             false => format!("@{}", post.username),
         };
         let mut comments = Comments::new(post.id, &author);
-        if network == Network::Threads {
-            comments = comments.of_replies();
-        }
+        comments = match network {
+            Network::Threads => comments.of_replies(),
+            _ => comments.under(post),
+        };
         let picture = self.comments_picture();
         if let Some(load) = comments.start_load(None, false) {
             comments.request = Some(self.meta.load_comments(post.id, None, false, picture, load));
@@ -5865,6 +5870,13 @@ impl App {
         }
         match key.code {
             _ if ctrl => return false,
+            // On the post at the pane's top, they act on the post.
+            KeyCode::Enter | KeyCode::Char('[' | ']' | 'y') | KeyCode::Left | KeyCode::Right
+                if comments.on_post =>
+            {
+                return self.on_feed_key(key, ctrl, pending_g);
+            }
+            KeyCode::Char('v') if comments.on_post => self.open_feed_item(),
             // `gg`, as in every pane.
             KeyCode::Char('g') => self.pending_g = true,
             KeyCode::Enter => self.open_comment(),
@@ -5873,6 +5885,7 @@ impl App {
             KeyCode::Char(']') | KeyCode::Right => self.step_comment_item(1),
             KeyCode::Char('y') => self.copy_comment(),
             KeyCode::Char('o') => self.open_post_outside(),
+            KeyCode::Char('r') => self.reload_comments(),
             KeyCode::Char(' ') => self.pause_video(),
             KeyCode::Char('m') => self.mute_video(),
             KeyCode::Char(',') => self.seek_video(-player::SEEK_STEP),
@@ -5886,6 +5899,20 @@ impl App {
             _ => {}
         }
         true
+    }
+
+    /// `r` in the comments pane: the first page again, if it didn't come.
+    fn reload_comments(&mut self) {
+        let picture = self.comments_picture();
+        let Some(comments) = self.comments.as_mut().filter(|c| c.none_came()) else {
+            return;
+        };
+        if let Some(load) = comments.start_load(None, false) {
+            let request = self
+                .meta
+                .load_comments(comments.post_id, None, false, picture, load);
+            comments.request = Some(request);
+        }
     }
 
     /// The next page of top comments, once the cursor nears the last.
@@ -5920,7 +5947,7 @@ impl App {
             return;
         }
         match failed {
-            Some(why) => self.status = Some(format!("Comments: {why}")),
+            Some(why) => self.status = Some(format!("{}: {why}", comments.what())),
             None => self.load_more_comments(),
         }
     }
@@ -10077,9 +10104,9 @@ mod tests {
         // Space pauses it from the comments too.
         press(&mut app, KeyCode::Char(' '), none);
         assert!(app.playing.as_ref().unwrap().paused);
-        // Enter while the page loads says so, and asks for nothing.
+        // The cursor is on the post, at the pane's top: Enter is about it.
         press(&mut app, KeyCode::Enter, none);
-        assert!(app.status.take().unwrap().contains("Still loading"));
+        assert!(!app.playing.as_ref().unwrap().paused);
         comments_page(
             &mut app,
             vec![
@@ -10095,6 +10122,7 @@ mod tests {
             "{rows:#?}"
         );
         // `j` moves through the comments, not the posts.
+        press(&mut app, KeyCode::Char('j'), none);
         press(&mut app, KeyCode::Char('j'), none);
         assert_eq!(app.feed.as_ref().unwrap().selected, 1);
         press(&mut app, KeyCode::Enter, none);
@@ -11395,6 +11423,110 @@ mod tests {
         assert_eq!(app.chats.filter(), "fee");
         assert!(app.chats.ids().contains(&FEED));
         assert_eq!(app.selected, Some(FEED));
+    }
+
+    #[test]
+    fn a_posts_caption_stays_over_its_comments_and_its_keys_there_are_the_posts() {
+        let mut app = test_app("comments-post");
+        let none = KeyModifiers::NONE;
+        open_the_feed(&mut app);
+        let item = |id: i32| {
+            serde_json::json!({"kind": "photo", "file_id": id, "width": 1080, "height": 1350,
+                "thumbnail": {"file_id": id, "width": 1080, "height": 1350}})
+        };
+        let caption: Vec<String> = (1..=8).map(|n| format!("line {n}.")).collect();
+        feed_page(
+            &mut app,
+            vec![
+                post(
+                    1,
+                    serde_json::json!({"caption": caption.join("\n"), "media": [item(11), item(12)]}),
+                ),
+                post(2, serde_json::json!({})),
+            ],
+            false,
+        );
+        press(&mut app, KeyCode::Char('c'), none);
+        // All of it in the pane, before any comment came.
+        let pane = |app: &mut App| -> Vec<String> {
+            let left = ui::comments::split(app.chat_area)[1].x;
+            screen_of(app, 160)
+                .iter()
+                .map(|row| row.chars().skip(left.into()).collect())
+                .collect()
+        };
+        screen_of(&mut app, 160);
+        let rows = pane(&mut app);
+        assert!(rows.iter().any(|r| r.contains("▌ line 8.")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("Loading the comments")));
+        comments_page(
+            &mut app,
+            vec![comment(10, serde_json::json!({"replies": 2}))],
+            false,
+        );
+        // Its photos, and what there is to copy of it.
+        press(&mut app, KeyCode::Char(']'), none);
+        press(&mut app, KeyCode::Enter, none);
+        let photo = app.photo_view.take().expect("the post's photo");
+        assert_eq!((photo.photo.file_id, photo.comment), (12, None));
+        press(&mut app, KeyCode::Char('v'), none);
+        assert!(app.photo_view.is_some(), "`v` opens it too");
+        // Its photos only: another post's would close the comments.
+        let shown = |app: &App| app.photo_view.as_ref().map(|v| v.photo.file_id);
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!(shown(&app), Some(12));
+        assert!(app.status.take().unwrap().contains("in this post"));
+        press(&mut app, KeyCode::Char('h'), none);
+        assert_eq!(shown(&app), Some(11));
+        press(&mut app, KeyCode::Esc, none);
+        assert!(app.comments.is_some() && app.comments_focus);
+        press(&mut app, KeyCode::Char('y'), none);
+        let menu = app.menu.take().expect("its link, its text and its photo");
+        assert!(menu.targets.iter().any(|t| matches!(t, Target::Text(..))));
+        // On the comment, they're the comment's, and the caption's start stays.
+        press(&mut app, KeyCode::Char('j'), none);
+        let rows = pane(&mut app);
+        assert!(rows.iter().any(|r| r.contains("  line 1.")), "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.contains("line 8.")), "{rows:#?}");
+        press(&mut app, KeyCode::Enter, none);
+        assert!(app.photo_view.is_none());
+        assert_eq!(sent_with(&app, "load_comments")[1]["replies_of"], 10);
+    }
+
+    #[test]
+    fn enter_in_comments_still_loading_says_so_and_asks_for_nothing() {
+        let mut app = test_app("comments-loading");
+        let none = KeyModifiers::NONE;
+        open_the_feed(&mut app);
+        feed_page(
+            &mut app,
+            vec![post(1, serde_json::json!({"caption": ""}))],
+            false,
+        );
+        press(&mut app, KeyCode::Char('c'), none);
+        press(&mut app, KeyCode::Enter, none);
+        assert!(app.status.take().unwrap().contains("Still loading"));
+        assert_eq!(sent_with(&app, "load_comments").len(), 1);
+        // They didn't come: `r` asks for the first page again.
+        let popup = app.comments.as_ref().unwrap();
+        let (post_id, load) = (popup.post_id, popup.loading.unwrap().0);
+        app.on_meta(MetaEvent::Comments {
+            post_id,
+            load,
+            page: Err("Instagram says slow down.".into()),
+        });
+        let rows = screen_of(&mut app, 160);
+        assert!(
+            rows.iter().any(|r| r.contains("r tries again")),
+            "{rows:#?}"
+        );
+        assert!(rows.iter().any(|r| r.contains("r try again ·")));
+        press(&mut app, KeyCode::Char('j'), none);
+        assert_eq!(sent_with(&app, "load_comments").len(), 1);
+        press(&mut app, KeyCode::Char('r'), none);
+        press(&mut app, KeyCode::Char('r'), none);
+        let asked = sent_with(&app, "load_comments");
+        assert_eq!((asked.len(), asked[1]["more"].as_bool()), (2, Some(false)));
     }
 
     #[test]

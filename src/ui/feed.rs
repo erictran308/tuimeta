@@ -1,8 +1,9 @@
 //! The feed: its posts one under another, each its author over its photo or
 //! video (a carousel's one at a time), then its likes and comments and its
-//! caption. The selected post has a bar down its left and more of its
-//! caption. Inside Pepper, a video playing shows over its cover, in the box
-//! [`draw`] returns, or filling the window ([`draw_full_screen`]).
+//! caption. The selected post has a bar down its left and as much of its
+//! caption as the pane holds. Inside Pepper, a video playing shows over its
+//! cover, in the box [`draw`] returns, or filling the window
+//! ([`draw_full_screen`]).
 
 use chrono::{Datelike, Local, TimeZone};
 use ratatui::Frame;
@@ -21,9 +22,11 @@ use crate::images::Images;
 use crate::messages::{Preview, duration};
 use crate::theme::Colors;
 
-/// Caption lines of a post that isn't selected, and of the one that is.
+/// Caption lines of a post that isn't selected; the one that is has as many
+/// as the pane holds.
 const CAPTION_LINES: usize = 2;
-const SELECTED_CAPTION_LINES: usize = 8;
+/// Caption lines a tall photo leaves room for under it.
+const CAPTION_ROOM: usize = 8;
 /// Rows a post takes besides its photo and caption: the author, a blank one
 /// on each side of the photo, the line of counts, and a blank one after it.
 const FRAME_ROWS: u16 = 5;
@@ -98,7 +101,7 @@ pub fn draw(
     }
     // A bar and a space on the left, a space on the right, in a column no
     // wider than MAX_POST_COLS, centered.
-    let (width, max_rows) = media_room(inner);
+    let (width, _) = media_room(inner);
     let column = Rect {
         x: inner.x + inner.width.saturating_sub(width + 3) / 2,
         width: (width + 3).min(inner.width),
@@ -108,8 +111,12 @@ pub fn draw(
     let layout = |feed: &Feed, i: usize| {
         let post = &feed.posts[i];
         let item = post.media.get(feed.shown_index(post));
-        let caption = caption_lines(post, width.into(), i == feed.selected);
-        let media = media_cells(item, width, max_rows, font);
+        let media = post_media(post, item, inner, font);
+        let lines = match i == feed.selected {
+            true => usize::from(inner.height.saturating_sub(FRAME_ROWS + media.1)),
+            false => 0,
+        };
+        let caption = caption_lines(post, width.into(), lines.max(CAPTION_LINES));
         (media, caption)
     };
     let height = |feed: &Feed, i: usize| {
@@ -119,15 +126,16 @@ pub fn draw(
     // The selected post in view, all of it if it fits.
     let before = feed.top;
     feed.selected = feed.selected.min(feed.posts.len() - 1);
-    feed.top = feed.top.min(feed.selected);
-    while feed.top < feed.selected
-        && (feed.top..=feed.selected)
-            .map(|i| u32::from(height(feed, i)))
-            .sum::<u32>()
-            > u32::from(inner.height)
-    {
-        feed.top += 1;
+    let mut first = feed.selected;
+    let mut used = u32::from(height(feed, first));
+    while first > feed.top {
+        used += u32::from(height(feed, first - 1));
+        if used > u32::from(inner.height) {
+            break;
+        }
+        first -= 1;
     }
+    feed.top = first;
     let off = feed.glide_rows(before, inner.height, view.glide_at, height);
     let pane = i32::from(inner.height);
 
@@ -240,17 +248,20 @@ pub fn draw(
         if let Some(still) = item.and_then(|it| it.still.as_ref()) {
             match n < feed::MADE_AHEAD {
                 true => {
-                    let (cols, rows) = media_cells(item, width, max_rows, font);
+                    let (cols, rows) = post_media(post, item, inner, font);
                     images.prepare(still, cols, rows);
                 }
                 false => images.prefetch(still),
             }
         }
     }
-    if i == feed.posts.len() && (0..pane).contains(&y) {
+    // Right under the last post, or on its own blank last row when it takes
+    // all of the pane.
+    if i == feed.posts.len() && (0..=pane).contains(&y) && pane > 0 {
         let end = feed_end(feed);
         if let Some(end) = end {
-            let row = Rect::new(inner.x, inner.y + y as u16, inner.width, 1);
+            let y = y.min(pane - 1) as u16;
+            let row = Rect::new(inner.x, inner.y + y, inner.width, 1);
             frame.render_widget(
                 Line::from(truncate(&end, inner.width.into()))
                     .fg(colors.muted)
@@ -369,8 +380,24 @@ pub(super) fn feed_end(feed: &Feed) -> Option<String> {
     }
 }
 
-/// The room a post's photo has inside the feed's pane `inner`: the columns
-/// it may be wide and the rows it may be tall.
+/// The cells `post`'s photo or video `item` takes in the feed's pane
+/// `inner`: no taller than leaves its caption room under it
+/// ([`CAPTION_ROOM`]), though never under half the pane for that. It's the
+/// same whether the post is selected or not, so its picture isn't made again
+/// at another size as the cursor comes by.
+fn post_media(post: &Post, item: Option<&Item>, inner: Rect, font: FontSize) -> (u16, u16) {
+    let (width, max_rows) = media_room(inner);
+    let caption = caption_lines(post, width.into(), CAPTION_ROOM).len() as u16;
+    let rows = inner
+        .height
+        .saturating_sub(FRAME_ROWS + caption)
+        .max(inner.height / 2)
+        .clamp(MIN_MEDIA_ROWS, max_rows);
+    media_cells(item, width, rows, font)
+}
+
+/// The most room a post's photo has inside the feed's pane `inner`: the
+/// columns it may be wide and the rows it may be tall.
 fn media_room(inner: Rect) -> (u16, u16) {
     let width = inner.width.saturating_sub(3).min(MAX_POST_COLS);
     let rows = inner
@@ -393,7 +420,7 @@ pub fn picture_box(area: Rect, font: FontSize) -> Option<(u32, u32)> {
 }
 
 /// `▌ Alice Example ✓ @alice.example · 3h`
-fn header(
+pub(super) fn header(
     post: &Post,
     bar: Span<'static>,
     width: usize,
@@ -553,17 +580,12 @@ pub(super) fn ago(date: i64, now: i64) -> String {
     }
 }
 
-/// The caption, wrapped to `width`, at most a few lines (more for the
-/// selected post), the last ending with `…` if there's more.
-fn caption_lines(post: &Post, width: usize, selected: bool) -> Vec<String> {
+/// The caption, wrapped to `width`, at most `max` lines, the last ending
+/// with `…` if there's more.
+fn caption_lines(post: &Post, width: usize, max: usize) -> Vec<String> {
     if post.caption.is_empty() || width < 2 {
         return Vec::new();
     }
-    let max = if selected {
-        SELECTED_CAPTION_LINES
-    } else {
-        CAPTION_LINES
-    };
     let options = textwrap::Options::new(width).break_words(true);
     let mut lines: Vec<String> = Vec::new();
     let mut more = false;
@@ -879,6 +901,46 @@ mod tests {
                 "{w}×{h}"
             );
         }
+    }
+
+    #[test]
+    fn a_tall_photo_leaves_room_for_the_selected_posts_caption() {
+        let (mut feed, mut images) = feed_of(2, serde_json::Value::Null);
+        let caption: Vec<String> = (1..=30).map(|n| format!("line {n}.")).collect();
+        feed.posts[0].caption = caption.join("\n");
+        let (rows, _) = drawn(&mut feed, &mut images, None, None);
+        // 24 rows in the border: half of them the photo's, 5 around it, and
+        // the caption's 7, the last saying there's more.
+        assert!(rows[17].contains("line 1."), "{rows:#?}");
+        assert!(rows[23].contains("line 7.…"), "{rows:#?}");
+        assert!(
+            !rows[24].contains("caught up"),
+            "there's another: {rows:#?}"
+        );
+        // The photo is as big once another post is selected.
+        let cells = |feed: &Feed| {
+            let post = &feed.posts[0];
+            let inner = Rect::new(1, 1, 78, 24);
+            post_media(post, post.media.first(), inner, FontSize::new(10, 20))
+        };
+        let before = cells(&feed);
+        feed.move_cursor(1);
+        assert_eq!(cells(&feed), before);
+        // A short caption takes nothing from the photo.
+        feed.move_cursor(-1);
+        feed.posts[0].caption = "sunset".into();
+        assert!(cells(&feed).1 > before.1);
+        // A wide photo leaves more room, and the caption takes it.
+        feed.posts[0].caption = caption.join("\n");
+        let still = feed.posts[0].media[0].still.as_mut().unwrap();
+        (still.width, still.height) = (1000, 100);
+        let (rows, _) = drawn(&mut feed, &mut images, None, None);
+        assert!(rows.iter().any(|r| r.contains("line 14.")), "{rows:#?}");
+        // The last post says it's the last, though it takes all of the pane.
+        feed.posts.truncate(1);
+        let (rows, _) = drawn(&mut feed, &mut images, None, None);
+        assert!(rows.iter().any(|r| r.contains("line 14.")), "{rows:#?}");
+        assert!(rows[24].contains("You're all caught up"), "{rows:#?}");
     }
 
     #[test]

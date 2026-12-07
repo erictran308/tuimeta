@@ -2259,6 +2259,22 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `m` mute · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
         ),
+        Focus::Messages
+            if app.comments_focus && app.comments.as_ref().is_some_and(|c| c.none_came()) =>
+        {
+            (
+                normal,
+                "  `r` try again · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `c` or `Esc` close · `Q` close the feed",
+            )
+        }
+        Focus::Messages
+            if app.comments_focus && app.comments.as_ref().is_some_and(|c| c.on_post) =>
+        {
+            (
+                normal,
+                "  `j/k` read on, then the comments · `Enter` or `v` photo or video · `[ ]` carousel · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `G` last comment · `c` or `Esc` close · `Q` close the feed",
+            )
+        }
         // Instagram's comments have no photos or videos here.
         Focus::Messages
             if app.comments_focus
@@ -2269,12 +2285,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         {
             (
                 normal,
-                "  `j/k` move · `Enter` show or hide replies · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `g/G` first/last · `c` or `Esc` close · `Q` close the feed",
+                "  `j/k` move · `Enter` show or hide replies · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `gg/G` top/bottom · `c` or `Esc` close · `Q` close the feed",
             )
         }
         Focus::Messages if app.comments.is_some() && app.comments_focus => (
             normal,
-            "  `j/k` move · `Enter` replies, photo or video · `v` photo or video · `[ ]` its photos · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `g/G` first/last · `c` or `Esc` close · `Q` close the feed",
+            "  `j/k` move · `Enter` replies, photo or video · `v` photo or video · `[ ]` its photos · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `gg/G` first/last · `c` or `Esc` close · `Q` close the feed",
         ),
         Focus::Messages if app.feed.is_some() && app.comments.is_some() => (
             normal,
@@ -2284,9 +2300,20 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             "  `Space` pause · `,/.` back/on 5 s · `m` mute · `f` full screen · `Esc` stop · `j/k` next/previous post · `[ ]` carousel · `o` open on the website · `h` back · `Q` close",
         ),
+        Focus::Messages
+            if app
+                .feed
+                .as_ref()
+                .is_some_and(|f| f.linked.is_some() && f.network == Network::Threads) =>
+        {
+            (
+                normal,
+                "  `Esc` on to the feed · `Enter` photo, video or link · `f` video full screen · `[ ]` photos · `c` replies · `o` open on the website · `y` copy · `r` reload · `Ctrl-o` back · `Q` close · `?` help · `q` quit",
+            )
+        }
         Focus::Messages if app.feed.as_ref().is_some_and(|f| f.linked.is_some()) => (
             normal,
-            "  `Esc` on to the feed · `Enter` photo, video or link · `f` video full screen · `[ ]` photos · `c` comments · `o` open on the website · `y` copy · `r` reload · `Ctrl-o` back · `Q` close · `?` help · `q` quit",
+            "  `Esc` on to the feed · `Enter` photo, video or link · `f` video full screen · `[ ]` photos · `c` caption and comments · `o` open on the website · `y` copy · `r` reload · `Ctrl-o` back · `Q` close · `?` help · `q` quit",
         ),
         Focus::Messages
             if app
@@ -2301,7 +2328,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         }
         Focus::Messages if app.feed.is_some() => (
             normal,
-            "  `j/k` next/previous post · `[ ]` carousel · `Enter` photo or video · `f` video full screen · `o` open on instagram.com · `y` copy · `r` reload · `gg/G` top/bottom · `h` back · `Q` close · `s` find anyone · `:` commands · `?` help · `q` quit",
+            "  `j/k` next/previous post · `[ ]` carousel · `Enter` photo or video · `f` video full screen · `c` caption and comments · `o` open on instagram.com · `y` copy · `r` reload · `gg/G` top/bottom · `h` back · `Q` close · `s` find anyone · `:` commands · `?` help · `q` quit",
         ),
         Focus::Messages if editing => (
             normal,

@@ -132,7 +132,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("r", "Reload: the newest posts"),
             (
                 "c",
-                "The post's comments (on Threads, replies), in a pane beside it (again to close)",
+                "The post's whole caption and comments (on Threads, its replies), in a pane beside it (again to close)",
             ),
             ("l", "Over to the comments pane, while it's open"),
             (
@@ -144,8 +144,15 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
     (
         "Comments",
         &[
-            ("j / k", "Next / previous comment"),
-            ("g / G", "First / last loaded"),
+            (
+                "j / k",
+                "Next / previous comment; above the first, all of an Instagram post's caption",
+            ),
+            ("gg / G", "The caption, or the first / last loaded"),
+            (
+                "Enter or v, [ / ], y",
+                "On the caption: open the post's photo or video, go through its others, copy",
+            ),
             (
                 "Enter",
                 "Show or hide a comment's replies (on a reply, more of them), or open its photo or video; a menu asks which",
@@ -159,6 +166,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "y",
                 "Copy the comment, or its photo or video; a menu asks which",
             ),
+            ("r", "Ask for them again, when none of them loaded"),
             ("o", "Open the post on its website, to answer there"),
             (
                 "Space / m",

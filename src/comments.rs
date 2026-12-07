@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::feed::{self, Item};
+use crate::feed::{self, Item, Post};
 use crate::messages;
 use crate::meta::CommentInfo;
 use crate::text;
@@ -114,6 +114,16 @@ pub struct Comments {
     pub author: String,
     /// Threads' replies rather than comments: what they're called.
     replies: bool,
+    /// The post itself, kept at the pane's top: who posted it and what it
+    /// says. `None` when it says nothing, and on Threads, whose feed shows
+    /// all of a post's text beside the pane.
+    pub post: Option<Post>,
+    /// The cursor is on it, above the first comment, and all of it shows.
+    pub on_post: bool,
+    /// Its first line drawn, when the pane can't hold all of it.
+    pub post_top: usize,
+    /// How far down that goes: the view says, as it draws.
+    pub post_last: usize,
     /// Top comments in order, each followed by its replies when shown.
     pub rows: Vec<Comment>,
     ids: HashSet<i64>,
@@ -142,6 +152,10 @@ impl Comments {
             post_id,
             author: author.to_string(),
             replies: false,
+            post: None,
+            on_post: false,
+            post_top: 0,
+            post_last: 0,
             rows: Vec::new(),
             ids: HashSet::new(),
             selected: 0,
@@ -176,6 +190,11 @@ impl Comments {
             && self.loading.is_none()
             && self.error.is_none()
             && self.selected + LOAD_AHEAD >= self.rows.len()
+    }
+
+    /// The first comments didn't come: `r` asks for them again.
+    pub fn none_came(&self) -> bool {
+        self.rows.is_empty() && self.loading.is_none() && self.error.is_some()
     }
 
     /// The answer to load `load`. Top comments go after the last; replies
@@ -240,16 +259,62 @@ impl Comments {
         true
     }
 
-    /// Moves the cursor `delta` rows, within the comments.
-    pub fn move_cursor(&mut self, delta: isize) {
+    /// Moves the cursor `delta` rows, within the comments and the post above
+    /// them. A post too long for the pane is read to its end first, a line
+    /// at a time (`G` goes straight to the last comment).
+    pub fn move_cursor(&mut self, mut delta: isize) {
+        if self.on_post {
+            let unread = delta != isize::MAX && self.post_top < self.post_last;
+            if delta <= 0 || unread || self.rows.is_empty() {
+                let top = self.post_top.saturating_add_signed(delta);
+                self.post_top = top.min(self.post_last);
+                return;
+            }
+            // The first step down is onto the first comment.
+            self.on_post = false;
+            self.post_top = 0;
+            delta = delta.saturating_sub(1);
+        } else if self.post.is_some() && delta < 0 && delta.unsigned_abs() > self.selected {
+            // Its end is what's above the first comment; gg goes to its start.
+            self.on_post = true;
+            self.post_top = match delta {
+                isize::MIN => 0,
+                _ => usize::MAX,
+            };
+            self.selected = 0;
+            return;
+        }
         let last = self.rows.len().saturating_sub(1);
         self.selected = self.selected.saturating_add_signed(delta).min(last);
-        // Moving on after a failed load tries again near the end.
-        self.error = None;
+        // Moving on after a failed load tries again near the end. With none
+        // to move through, why there are none stays said.
+        if !self.rows.is_empty() {
+            self.error = None;
+        }
     }
 
+    /// The comment under the cursor: none while it's on the post.
     pub fn selected_comment(&self) -> Option<&Comment> {
-        self.rows.get(self.selected)
+        match self.on_post {
+            true => None,
+            false => self.rows.get(self.selected),
+        }
+    }
+
+    /// With `post`, whose comments they are, at the pane's top, where the
+    /// cursor starts: all it says, then its comments. Not if it says nothing.
+    pub fn under(self, post: &Post) -> Self {
+        let says = !post.caption.is_empty();
+        Self {
+            // That Instagram suggested it takes the room of its author's
+            // name in a narrow pane, and the feed beside it says so.
+            post: says.then(|| Post {
+                suggested: false,
+                ..post.clone()
+            }),
+            on_post: says,
+            ..self
+        }
     }
 
     /// Threads' replies to a post, rather than comments: what the pane and
@@ -301,15 +366,16 @@ impl Comments {
     /// `[` / `]`: the selected comment's photo or video before or after the
     /// one shown. False when there's none that way.
     pub fn step_item(&mut self, step: isize) -> bool {
-        let Some(comment) = self.rows.get(self.selected) else {
+        let Some(comment) = self.selected_comment() else {
             return false;
         };
+        let id = comment.id;
         let next = self
             .shown_index(comment)
             .checked_add_signed(step)
             .filter(|&n| n < comment.media.len());
         if let Some(n) = next {
-            self.shown.insert(comment.id, n);
+            self.shown.insert(id, n);
         }
         next.is_some()
     }
@@ -573,6 +639,71 @@ mod tests {
         // Another comment has none.
         comments.move_cursor(1);
         assert!(comments.shown_item().is_none() && !comments.step_item(1));
+    }
+
+    #[test]
+    fn the_cursor_starts_on_the_post_and_goes_through_all_of_it_to_the_comments() {
+        let post = Post::from(&feed::tests::post(5, serde_json::json!({})));
+        let mut comments = Comments::new(5, "alice").under(&post);
+        let first = comments.start_load(None, false).unwrap();
+        comments.move_cursor(1);
+        assert!(comments.on_post, "no comments to go to yet");
+        comments.on_page(first, Ok((page(1..=8), false)));
+        assert!(comments.on_post && comments.selected_comment().is_none());
+        assert!(comments.shown_item().is_none() && comments.enter() == Replies::Nothing);
+        // Two lines of it don't fit in the pane.
+        comments.post_last = 2;
+        comments.move_cursor(1);
+        assert_eq!((comments.on_post, comments.post_top), (true, 1));
+        comments.move_cursor(5);
+        assert_eq!((comments.on_post, comments.post_top), (true, 2), "its end");
+        comments.move_cursor(-1);
+        assert_eq!(comments.post_top, 1);
+        comments.move_cursor(1);
+        comments.move_cursor(1);
+        assert_eq!(comments.selected_comment().unwrap().id, 1);
+        // Back up past the first comment is its end, so one `j` comes back.
+        comments.move_cursor(2);
+        comments.move_cursor(-5);
+        assert!(comments.on_post);
+        comments.move_cursor(1);
+        assert_eq!(comments.selected_comment().unwrap().id, 1);
+        // G goes to the last comment, however long the post; gg back to it.
+        comments.move_cursor(isize::MAX);
+        assert_eq!(comments.selected_comment().unwrap().id, 8);
+        comments.move_cursor(isize::MIN);
+        assert_eq!((comments.on_post, comments.post_top), (true, 0));
+    }
+
+    #[test]
+    fn why_the_first_comments_didnt_come_stays_until_they_are_asked_for_again() {
+        let post = Post::from(&feed::tests::post(5, serde_json::json!({})));
+        for mut comments in [
+            Comments::new(5, "alice"),
+            Comments::new(5, "alice").under(&post),
+        ] {
+            let first = comments.start_load(None, false).unwrap();
+            assert!(!comments.none_came(), "they're on their way");
+            comments.on_page(first, Err("Instagram says slow down.".into()));
+            // A key held down doesn't ask for them.
+            comments.move_cursor(1);
+            comments.move_cursor(-1);
+            assert!(comments.none_came() && !comments.wants_more());
+            let again = comments.start_load(None, false).unwrap();
+            comments.on_page(again, Ok((vec![], true)));
+            assert!(!comments.none_came(), "there are none");
+        }
+    }
+
+    #[test]
+    fn a_post_that_says_nothing_isnt_kept_above_its_comments() {
+        let post = Post::from(&feed::tests::post(5, serde_json::json!({"caption": ""})));
+        let mut comments = Comments::new(5, "alice").under(&post);
+        let first = comments.start_load(None, false).unwrap();
+        comments.on_page(first, Ok((page(1..=2), false)));
+        assert_eq!(comments.selected_comment().unwrap().id, 1);
+        comments.move_cursor(-1);
+        assert_eq!(comments.selected_comment().unwrap().id, 1);
     }
 
     #[test]

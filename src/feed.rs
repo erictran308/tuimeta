@@ -779,13 +779,20 @@ impl Feed {
 
     /// The photo after (or before) the one in post `post_id` whose file is
     /// `file_id`, through the carousels and then the posts loaded, for the
-    /// photo viewer's `l` and `h`. The cursor goes to its post, and its
-    /// carousel to it.
-    pub fn next_photo(&mut self, post_id: i64, file_id: i32, newer: bool) -> Option<(i64, Item)> {
+    /// photo viewer's `l` and `h`; with `alone`, only through that post's.
+    /// The cursor goes to its post, and its carousel to it.
+    pub fn next_photo(
+        &mut self,
+        post_id: i64,
+        file_id: i32,
+        newer: bool,
+        alone: bool,
+    ) -> Option<(i64, Item)> {
         let photos: Vec<(usize, usize)> = self
             .posts
             .iter()
             .enumerate()
+            .filter(|(_, post)| !alone || post.id == post_id)
             .flat_map(|(p, post)| {
                 post.media
                     .iter()
@@ -1376,13 +1383,17 @@ pub(crate) mod tests {
         assert!(feed.step_item(1));
         assert!(!feed.step_item(1));
         // The viewer skips the video, and goes on to the next post.
-        let (post_id, item) = feed.next_photo(1, 11, true).unwrap();
+        let (post_id, item) = feed.next_photo(1, 11, true, false).unwrap();
         assert_eq!((post_id, item.file.unwrap().id), (1, 13));
-        let (post_id, item) = feed.next_photo(1, 13, true).unwrap();
+        let (post_id, item) = feed.next_photo(1, 13, true, false).unwrap();
         assert_eq!((post_id, item.file.unwrap().id), (2, 20));
         assert_eq!(feed.selected, 1);
-        assert!(feed.next_photo(2, 20, true).is_none());
-        let (post_id, _) = feed.next_photo(2, 20, false).unwrap();
+        assert!(feed.next_photo(2, 20, true, false).is_none());
+        assert!(
+            feed.next_photo(2, 20, false, true).is_none(),
+            "of that post"
+        );
+        let (post_id, _) = feed.next_photo(2, 20, false, false).unwrap();
         assert_eq!((post_id, feed.selected), (1, 0));
         assert_eq!(feed.shown_item().unwrap().1.file.as_ref().unwrap().id, 13);
     }
