@@ -657,7 +657,7 @@ func (m *Messenger) Delete(ctx context.Context, ref backend.MessageRef) error {
 	if _, err := m.run(ctx, "delete", &socket.DeleteMessageTask{MessageId: msg.netID}); err != nil {
 		return err
 	}
-	m.locked(func() { m.deleted(c, msg.netID) })
+	m.locked(func() { m.removed(c, msg.netID) })
 	return nil
 }
 

@@ -229,13 +229,13 @@ func (m *Messenger) applyTable(tbl *table.LSTable, src tableSource) {
 	}
 	for _, d := range tbl.LSDeleteMessage {
 		if c := m.lookupChat(d.ThreadKey); c != nil {
-			m.deleted(c, d.MessageId)
+			m.removed(c, d.MessageId)
 		}
 	}
 	for _, d := range tbl.LSDeleteThenInsertMessage {
 		if d.IsUnsent {
 			if c := m.lookupChat(d.ThreadKey); c != nil {
-				m.deleted(c, d.MessageId)
+				m.removed(c, d.MessageId)
 			}
 		}
 	}
@@ -527,7 +527,7 @@ func (m *Messenger) applyHistory(u *table.UpsertMessages) {
 	for _, wm := range u.Messages {
 		m.applyRow(func() {
 			if wm.IsUnsent {
-				m.deleted(c, wm.MessageId)
+				m.removed(c, wm.MessageId)
 				return
 			}
 			msg := m.convertFB(c, wm)
@@ -565,7 +565,7 @@ func (m *Messenger) applyRow(apply func()) {
 func (m *Messenger) applyInsert(wm *table.WrappedMessage, src tableSource) {
 	c := m.chatByKey(wm.ThreadKey)
 	if wm.IsUnsent {
-		m.deleted(c, wm.MessageId)
+		m.removed(c, wm.MessageId)
 		return
 	}
 	if !c.known && c.kind == proto.DM && c.ttype == table.UNKNOWN_THREAD_TYPE {

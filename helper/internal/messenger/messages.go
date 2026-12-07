@@ -181,6 +181,15 @@ func (m *Messenger) takenBack(c *chat, netID string) {
 	m.deleted(c, netID)
 }
 
+// removed is deleted for an unencrypted message: what was downloaded of it
+// goes too; m.mu is held.
+func (m *Messenger) removed(c *chat, netID string) {
+	if msg := c.msgs[netID]; msg != nil {
+		m.forgetFiles(msg)
+	}
+	m.deleted(c, netID)
+}
+
 // deleted reports a message gone (unsent); m.mu is held.
 func (m *Messenger) deleted(c *chat, netID string) {
 	msg := c.msgs[netID]

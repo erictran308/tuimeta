@@ -539,7 +539,9 @@ Media are downloaded only on `download`, over https from Meta's hosts only
 `cdninstagram.com`, `whatsapp.net`, every redirect checked), with no
 cookies; an expired address is looked up again in its message once, and
 videos sent to Messenger's video host come a megabyte at a time, as the web
-client fetches them. Encrypted media are downloaded and decrypted by
+client fetches them. What was downloaded of a message goes when it's seen
+here that it was unsent, unless another message here shows it too. Encrypted
+media are downloaded and decrypted by
 whatsmeow, through a temporary file in `messenger/` that's never let grow
 past 16 MB for photos and GIFs that are pictures, 2 MB for stickers and 200
 MB otherwise, whatever size the message claims, and deleted afterwards; one

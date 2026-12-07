@@ -18,7 +18,7 @@ Older versions' changes are in the git log.
 - **What the status bar has to say is no longer cut off.** Errors and "Downloading…" came after the list of keys, off the right of most windows in a chat. Now they come before it when they wouldn't fit after it.
 - **A file sent twice in Messenger's encrypted chats can still be opened when one of the two messages is unsent or disappears.** Its download was deleted, or called off part way, and couldn't be asked for again until the next start. Now it stays, as on WhatsApp. This is the helper's: rebuild it.
 - **What's shown for an encrypted Messenger message that couldn't be read goes** when the message turns out to have been unsent or to have disappeared, or to be several photos, which show in its place. It stayed until the next start.
-- **Unsending your own encrypted Messenger message, or leaving an encrypted group, deletes what was downloaded of it**, as when someone else unsends theirs.
+- **Unsending a Messenger message deletes what was downloaded of it**, whoever's it is, encrypted or not. Only someone else's encrypted message did that. Leaving an encrypted group does it for that group's encrypted messages.
 - **Files pasted or dropped while a popup is up no longer get attached behind it**, where the next Enter could send them.
 - **`Enter` and `y` on any photo of an album offer the links of its caption**, which only its last photo did.
 - **Keys work on non-US layouts and terminals that report Shift apart:** a capital command (`G`, `R`, `X`, `H`, `Q`, `O`) works when the terminal sends the small letter with Shift, and on a Russian (ЙЦУКЕН) or Ukrainian layout the keys move and act as their QWERTY twins, while typing goes in as it is.

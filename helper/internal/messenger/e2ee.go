@@ -353,11 +353,11 @@ func fileIDs(msg *message) []int32 {
 // what's being downloaded of them; m.mu is held. A file another message here
 // still shows (a forward of the same photo, the same still) stays, and so
 // does its file id, and is noted for later starts to delete (deleteLeft): the
-// other message may not be in the store (the backup's), or name the file
-// otherwise, and nothing would find it to delete then. Every message is gone
-// through once, so those that go together are given together; and it's
-// called before they're reported gone, or tuimeta, told, could ask for a
-// file again just before its download is ended.
+// other message may not be in the store (the backup's, an unencrypted one),
+// or name the file otherwise, and nothing would find it to delete then.
+// Every message is gone through once, so those that go together are given
+// together; and it's called before they're reported gone, or tuimeta, told,
+// could ask for a file again just before its download is ended.
 func (m *Messenger) forgetFiles(msgs ...*message) {
 	if m.d.Downloads == nil {
 		return
@@ -407,10 +407,10 @@ func (m *Messenger) forgetFiles(msgs ...*message) {
 }
 
 // deleteLeft deletes the downloads forgetFiles left in earlier runs, but for
-// those a message read back still shows, which are looked at again next
-// time; m.mu is held. A message of the backup showing one has it downloaded
-// again. It's done once a run, before anything is shown: at a login after
-// that, tuimeta may be showing them.
+// those a message here still shows, which are looked at again next time;
+// m.mu is held. A message loaded later that shows one has it downloaded
+// again. It's done once a run, as the store is first opened: at a login
+// after that, tuimeta may have the path of one it showed before.
 func (m *Messenger) deleteLeft(ctx context.Context) {
 	done := m.leftDeleted
 	m.leftDeleted = true

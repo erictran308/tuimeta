@@ -3,6 +3,7 @@
 package messenger
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -172,6 +173,62 @@ func TestEditsAndUnsendsUpdateTheMessage(t *testing.T) {
 	}
 	if c := h.chat(aliceID); c.log.Len() != 0 {
 		t.Error("the unsent message is still in the history")
+	}
+}
+
+func TestAnUnsentMessageTakesItsDownloadUnlessAnotherShowsIt(t *testing.T) {
+	ways := map[string]func(h *harness, id string){
+		"unsent": func(h *harness, id string) {
+			h.apply(&table.LSTable{LSDeleteMessage: []*table.LSDeleteMessage{{ThreadKey: aliceID, MessageId: id}}})
+		},
+		"replaced": func(h *harness, id string) {
+			h.apply(&table.LSTable{LSDeleteThenInsertMessage: []*table.LSDeleteThenInsertMessage{{ThreadKey: aliceID, MessageId: id, IsUnsent: true}}})
+		},
+		"new, as unsent": func(h *harness, id string) {
+			msg := textMsg(aliceID, id, selfID, -2, "")
+			msg.IsUnsent = true
+			h.apply(&table.LSTable{LSInsertMessage: []*table.LSInsertMessage{msg}})
+		},
+		"in a page of history": func(h *harness, id string) {
+			h.apply(&table.LSTable{
+				LSInsertNewMessageRange: []*table.LSInsertNewMessageRange{{ThreadKey: aliceID}},
+				LSUpsertMessage:         []*table.LSUpsertMessage{{ThreadKey: aliceID, MessageId: id, SenderId: selfID, TimestampMs: ms(-2), IsUnsent: true}},
+			})
+		},
+		"by you, here": func(h *harness, id string) {
+			c := h.chat(aliceID)
+			if err := h.m.Delete(context.Background(), h.ref(c, c.msgs[id].ids[0])); err != nil {
+				h.t.Fatal(err)
+			}
+		},
+	}
+	for name, unsend := range ways {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.apply(&table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{dmThread(aliceID, -10, -10, 0)}})
+			h.load()
+			dl := h.downloads()
+			for _, id := range []string{"mid.$pic", "mid.$again"} {
+				h.apply(&table.LSTable{
+					LSInsertMessage: []*table.LSInsertMessage{textMsg(aliceID, id, selfID, -2, "")},
+					LSInsertBlobAttachment: []*table.LSInsertBlobAttachment{{
+						ThreadKey: aliceID, MessageId: id, AttachmentFbid: "42", AttachmentType: table.AttachmentTypeImage,
+						PlayableUrl: "https://scontent.xx.fbcdn.net/42.jpg", PlayableUrlMimeType: "image/jpeg",
+						PreviewUrl: "https://scontent.xx.fbcdn.net/p42.jpg", PreviewUrlMimeType: "image/jpeg",
+					}},
+				})
+			}
+			unsend(h, "mid.$pic")
+			if len(dl.keys()) != 0 || h.chat(aliceID).log.Len() != 1 {
+				t.Fatalf("removed %v, which a message shows; %d messages left", dl.keys(), h.chat(aliceID).log.Len())
+			}
+			unsend(h, "mid.$again")
+			got := dl.keys()
+			slices.Sort(got)
+			if !slices.Equal(got, []string{"fb-preview:42", "fb:42"}) || h.chat(aliceID).log.Len() != 0 {
+				t.Errorf("removed %v; %d messages left", got, h.chat(aliceID).log.Len())
+			}
+		})
 	}
 }
 
