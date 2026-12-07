@@ -320,12 +320,8 @@ func (m *Messenger) expire() {
 	}
 }
 
-// forgetFiles deletes what was downloaded of msg (its files, their stills,
-// its link's picture), once msg is gone; m.mu is held.
-func (m *Messenger) forgetFiles(msg *message) {
-	if msg == nil || m.d.Downloads == nil {
-		return
-	}
+// fileIDs are msg's files, their stills and its link's picture.
+func fileIDs(msg *message) []int32 {
 	var files []int32
 	for _, md := range msg.media {
 		files = append(files, md.FileID)
@@ -336,7 +332,34 @@ func (m *Messenger) forgetFiles(msg *message) {
 	if msg.preview != nil && msg.preview.Image != nil {
 		files = append(files, msg.preview.Image.FileID)
 	}
-	for _, id := range files {
+	return files
+}
+
+// forgetFiles deletes what was downloaded of msg once msg is gone, and ends
+// what's being downloaded of it; m.mu is held. A file another message here
+// still shows (a forward of the same photo, the same still) stays, and so
+// does its file id, as on WhatsApp.
+func (m *Messenger) forgetFiles(msg *message) {
+	if msg == nil || m.d.Downloads == nil {
+		return
+	}
+	gone := map[int32]bool{}
+	for _, id := range fileIDs(msg) {
+		gone[id] = true
+	}
+	if len(gone) == 0 {
+		return
+	}
+	for _, c := range m.chats {
+		for _, other := range c.msgs {
+			if other != msg {
+				for _, id := range fileIDs(other) {
+					delete(gone, id)
+				}
+			}
+		}
+	}
+	for id := range gone {
 		if ref, ok := m.d.Files.Get(id); ok {
 			m.d.Downloads.Remove(ref)
 		}

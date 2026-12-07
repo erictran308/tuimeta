@@ -134,6 +134,37 @@ func TestDisappearingMessagesGoWhenTheirSenderSaid(t *testing.T) {
 	}
 }
 
+func TestAFileAnotherMessageStillShowsStaysWhenOneOfThemGoes(t *testing.T) {
+	h := newHarness(t)
+	h.openKept()
+	h.load()
+	dl := h.downloads()
+	photo := func(id string, min int, secs uint32) {
+		h.m.receiveWA(waMsg(jid(aliceID), jid(aliceID), id, min, waPhoto(t, []byte("sha"), []byte("key"), "/v/d1", nil), timer(secs, sendBased, 0)))
+	}
+	// The same photo sent four times: gone after one hour, two, and two of
+	// them at once after three.
+	photo("F1", -4, 3600)
+	photo("F2", -3, 2*3600)
+	photo("F3", -2, 3*3600)
+	photo("F4", -1, 3*3600)
+	msgs := h.rec.messages()
+	if len(msgs) != 4 || msgs[0].Media.FileID == 0 || msgs[0].Media.FileID != msgs[3].Media.FileID {
+		t.Fatalf("messages %+v", msgs)
+	}
+	ref, _ := h.deps.Files.Get(msgs[0].Media.FileID)
+	for hours := 1; hours <= 3; hours++ {
+		h.at(time.Duration(hours)*time.Hour + time.Minute)
+		h.m.sweep(h.kept())
+		if last := hours == 3; slices.Contains(dl.keys(), ref.Key) != last {
+			t.Fatalf("after %d hours, deleted %v", hours, dl.keys())
+		}
+	}
+	if del := h.rec.of("message_deleted"); len(del) != 4 {
+		t.Errorf("deleted %+v", del)
+	}
+}
+
 func TestDisappearedMessagesDontComeBackAtTheNextStart(t *testing.T) {
 	h := newHarness(t)
 	gen := h.openKept()

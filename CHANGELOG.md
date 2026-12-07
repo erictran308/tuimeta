@@ -16,6 +16,7 @@ Older versions' changes are in the git log.
 - **The part of a picture to the right of a popup shows right with kitty's image protocol**, rather than blank or as strips of another part.
 - **A photo or chat picture that failed to download is tried again** a minute later while it's still on screen, then less and less often, down to once an hour, instead of staying blank until the next start. It's quiet: no error in the status bar. Up to 512 chat pictures are kept, from 300.
 - **What the status bar has to say is no longer cut off.** Errors and "Downloading…" came after the list of keys, off the right of most windows in a chat. Now they come before it when they wouldn't fit after it.
+- **A file sent twice in Messenger's encrypted chats can still be opened when one of the two messages is unsent or disappears.** Its download was deleted, or called off part way, and couldn't be asked for again until the next start. Now it stays while any message shows it, as on WhatsApp. This is the helper's: rebuild it.
 - **Files pasted or dropped while a popup is up no longer get attached behind it**, where the next Enter could send them.
 - **`Enter` and `y` on any photo of an album offer the links of its caption**, which only its last photo did.
 - **Keys work on non-US layouts and terminals that report Shift apart:** a capital command (`G`, `R`, `X`, `H`, `Q`, `O`) works when the terminal sends the small letter with Shift, and on a Russian (ЙЦУКЕН) or Ukrainian layout the keys move and act as their QWERTY twins, while typing goes in as it is.
