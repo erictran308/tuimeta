@@ -13,7 +13,7 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui_image::FontSize;
-use ratatui_image::sliced::{SignedPosition, SlicedImage};
+use ratatui_image::sliced::SignedPosition;
 use unicode_width::UnicodeWidthStr;
 
 use super::feed::{
@@ -869,10 +869,10 @@ fn draw_avatar(
     if covered && images.paints_over() {
         return;
     }
-    if let Some(image) = images.get(still, AVATAR_COLS, AVATAR_ROWS, covered) {
-        let position = SignedPosition::from((at.0 as i16, at.1));
-        frame.render_widget(SlicedImage::new(image, position), area);
-    }
+    let position = SignedPosition::from((at.0 as i16, at.1));
+    images.draw(frame, area, position, |i| {
+        i.get(still, AVATAR_COLS, AVATAR_ROWS)
+    });
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -17,6 +18,12 @@ const PNG_MAX_BYTES: u64 = 8 * 1000 * 1000;
 /// Pasted images are kept this long: the helper reads the file when the
 /// message is sent, which may be a while after the paste.
 const OUTBOX_KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How long a paste may take. Under Wayland the program that copied hands
+/// over what it copied itself, and one that hangs never does.
+const PASTE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How many pastes may be waiting for their program at once: one given up
+/// on goes on waiting.
+const MAX_PASTES: usize = 3;
 
 /// How text got to the clipboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +69,8 @@ pub struct Clipboard {
     tx: UnboundedSender<ClipboardEvent>,
     /// Where pasted images are saved for the helper to send.
     outbox: PathBuf,
+    /// Shared with each thread reading the clipboard, to count them.
+    pastes: Arc<()>,
 }
 
 impl Clipboard {
@@ -70,6 +79,7 @@ impl Clipboard {
             system: None,
             tx,
             outbox,
+            pastes: Arc::new(()),
         }
     }
 
@@ -113,16 +123,54 @@ impl Clipboard {
         });
     }
 
-    /// Reads the clipboard on a blocking thread, since an image takes a
-    /// moment to convert and save. It comes back as a [`Pasted`] for
-    /// `chat_id`: files first, as a file manager copies an icon image along
-    /// with them, then an image, then text.
+    /// Reads the clipboard on a thread, since an image takes a moment to
+    /// convert and save. It comes back as a [`Pasted`] for `chat_id`: files
+    /// first, as a file manager copies an icon image along with them, then
+    /// an image, then text.
     pub fn paste(&self, chat_id: i64) {
-        let tx = self.tx.clone();
         let outbox = self.outbox.clone();
-        tokio::task::spawn_blocking(move || {
-            let content = read(&outbox);
+        self.paste_from(chat_id, PASTE_TIMEOUT, move || read(&outbox));
+    }
+
+    /// [`paste`](Self::paste), of what `read` gives within `timeout`.
+    fn paste_from(
+        &self,
+        chat_id: i64,
+        timeout: Duration,
+        read: impl FnOnce() -> Result<Paste, String> + Send + 'static,
+    ) {
+        let tx = self.tx.clone();
+        let pasted = move |content| {
             let _ = tx.send(ClipboardEvent::Pasted(Pasted { chat_id, content }));
+        };
+        if Arc::strong_count(&self.pastes) > MAX_PASTES {
+            return pasted(Err("The clipboard doesn't answer".into()));
+        }
+        let counted = self.pastes.clone();
+        let (done, read_it) = tokio::sync::oneshot::channel();
+        // Not one of tokio's threads, which quitting waits for.
+        let started = std::thread::Builder::new()
+            .name("clipboard".into())
+            .spawn(move || {
+                // Given up on meanwhile, nobody sends it, and text may be
+                // anything: the PIN, from a password manager.
+                match done.send(read()) {
+                    Err(Ok(Paste::Image(path))) => {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Err(Ok(Paste::Text(text))) => crate::meta::overwrite(&mut text.into_bytes()),
+                    _ => {}
+                }
+                drop(counted);
+            });
+        if let Err(e) = started {
+            return pasted(Err(format!("Can't read the clipboard: {e}")));
+        }
+        tokio::spawn(async move {
+            pasted(match tokio::time::timeout(timeout, read_it).await {
+                Ok(Ok(content)) => content,
+                _ => Err("Reading the clipboard took too long".into()),
+            });
         });
     }
 
@@ -266,6 +314,38 @@ mod tests {
     #[test]
     fn the_terminal_gets_the_text_in_base64() {
         assert_eq!(osc52("hi ✓"), "\x1b]52;c;aGkg4pyT\x07");
+    }
+
+    #[test]
+    fn a_program_that_never_hands_over_what_it_copied_holds_up_neither_pasting_nor_quitting() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let clipboard = Clipboard::new(tx, PathBuf::new());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for i in 0..MAX_PASTES + 2 {
+            let pasted = runtime.block_on(async {
+                clipboard.paste_from(7, Duration::from_millis(20), || {
+                    loop {
+                        std::thread::park();
+                    }
+                });
+                rx.recv().await.unwrap()
+            });
+            let ClipboardEvent::Pasted(pasted) = pasted else {
+                panic!("not a paste");
+            };
+            assert_eq!(pasted.chat_id, 7);
+            let said = pasted.content.err();
+            // However often it's tried, only so many threads wait.
+            assert_eq!(
+                said.as_deref(),
+                Some(match i < MAX_PASTES {
+                    true => "Reading the clipboard took too long",
+                    false => "The clipboard doesn't answer",
+                })
+            );
+        }
+        // As at the end of `main`, which waits for tokio's own threads.
+        drop(runtime);
     }
 
     #[test]

@@ -126,8 +126,11 @@ The status bar lists the keys for wherever you are, and `?` lists them all.
 | | `d` | Unsend your message |
 | | `R` / `X` | React / take your reaction back |
 | | `y` | Copy |
+| | `v` | Show the message's text to select part of it with vim's motions (`v` starts and stops selecting, `y` copies what's selected, `Esc` closes) |
+| | `O` | Show its photo or file in your file manager, downloading it first |
 | | `a` / `p` | Attach a file / paste |
 | | `gd` | Go to the message a reply answers |
+| | `Q` | Close the chat (or feed), leaving the chat list |
 | Instagram and Threads feeds | `j` / `k`, `gg` / `G` | Next, previous post |
 | | `[` / `]` | The photo or video before / after in a carousel |
 | | `Enter` | Show the photo, or play the video (inside Pepper; elsewhere in your player); on Threads, the post it quotes or its link's card (a link to an Instagram or Threads post shows that post here). A post with several of these asks which |

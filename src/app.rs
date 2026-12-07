@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::io::stdout;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
@@ -34,6 +36,7 @@ use crate::picker::{ChatPicker, Choice};
 use crate::pin::PinPrompt;
 use crate::player::{self, Player, PlayerEvent};
 use crate::reactions::{self, ReactMenu};
+use crate::select::{self, TextSelect};
 use crate::settings::{self, Settings, Side};
 use crate::term::{self, Terminal};
 use crate::text;
@@ -344,6 +347,12 @@ fn file_target(id: i64, msg: &crate::messages::Msg, file: MediaFile) -> Target {
     }
 }
 
+/// The name of the downloaded file at `path`, to show: it's the sender's.
+fn file_name(path: &str) -> String {
+    let name = Path::new(path).file_name().unwrap_or_default();
+    text::clean(&name.to_string_lossy())
+}
+
 /// Whether a file opens in a viewer or player, never as a program; see
 /// [`SAFE_TO_OPEN`].
 fn safe_to_open(path: &str) -> bool {
@@ -526,6 +535,12 @@ impl Jumps {
         let next = from.pop()?;
         to.extend(here);
         Some(next)
+    }
+
+    /// Opened chat `chat_id` with nothing open: if it's where Ctrl-o would
+    /// go, Ctrl-o goes on to the place before.
+    fn returned(&mut self, chat_id: i64) {
+        self.back.pop_if(|j| j.chat_id == chat_id);
     }
 
     /// Ctrl-o has somewhere to go.
@@ -739,13 +754,23 @@ pub struct App {
     clipboard: Clipboard,
     /// Files being downloaded to copy when done, by file id.
     pub copying: HashMap<i32, MediaFile>,
+    /// Files being downloaded for `O`, to show in the file manager when done.
+    pub revealing: HashSet<i32>,
+    /// Where each of those files was asked for: in which chats (or feeds'
+    /// rows), and on which message if one has it. The helper says nothing of
+    /// a download it ends because that went.
+    waiting: HashMap<i32, HashSet<(i64, Option<i64>)>>,
+    /// [`App::busy`] as of the last frame, for a thread about to bring up a
+    /// window that takes the keys.
+    keys_taken: Arc<AtomicBool>,
     /// The clipboard is being read for `p`.
     pub pasting: bool,
     pub toast: Option<Toast>,
     /// Shown over everything when Enter or `y` finds several things.
     pub menu: Option<PickMenu>,
-    /// The message of the open chat `menu` is about.
-    menu_message: Option<i64>,
+    /// The messages of the open chat `menu` is about: the one under the
+    /// cursor and, in an album, the part with the caption.
+    menu_messages: Vec<i64>,
     /// Messages of the open chat that came in, changed, or came under the
     /// cursor through someone else's deletion in the last
     /// [`CONFIRM_GRACE`], and when: an Enter that quick was typed for what
@@ -753,6 +778,8 @@ pub struct App {
     changed: HashMap<i64, Instant>,
     pub delete_menu: Option<DeleteMenu>,
     pub react_menu: Option<ReactMenu>,
+    /// `v`: a message's text, to select part of it and copy that.
+    pub text_select: Option<TextSelect>,
     /// Enter on a photo: it, as big as the window allows.
     pub photo_view: Option<PhotoView>,
     /// `s` to find a chat to open.
@@ -885,6 +912,9 @@ pub struct App {
     plays: u64,
     player_tx: UnboundedSender<PlayerEvent>,
     player_rx: Option<UnboundedReceiver<PlayerEvent>>,
+    /// Why a file wasn't shown in the file manager (`O`).
+    reveal_tx: UnboundedSender<String>,
+    reveal_rx: Option<UnboundedReceiver<String>>,
     exit: bool,
 }
 
@@ -904,6 +934,7 @@ impl App {
             .resolve(|name| std::env::var(name).ok());
         let rounded = settings.corners.rounded(|name| std::env::var(name).ok());
         let (player_tx, player_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (reveal_tx, reveal_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = Self {
             meta,
             screen: login_screen(LoginStep::Connecting),
@@ -916,15 +947,19 @@ impl App {
             composer: new_composer(),
             images,
             opening: HashSet::new(),
+            revealing: HashSet::new(),
+            waiting: HashMap::new(),
+            keys_taken: Arc::default(),
             clipboard,
             copying: HashMap::new(),
             pasting: false,
             toast: None,
             menu: None,
-            menu_message: None,
+            menu_messages: Vec::new(),
             changed: HashMap::new(),
             delete_menu: None,
             react_menu: None,
+            text_select: None,
             photo_view: None,
             picker: None,
             finding: None,
@@ -987,6 +1022,8 @@ impl App {
             plays: 0,
             player_tx,
             player_rx: Some(player_rx),
+            reveal_tx,
+            reveal_rx: Some(reveal_rx),
             exit: false,
         };
         app.use_saved_theme();
@@ -1035,6 +1072,10 @@ impl App {
             .player_rx
             .take()
             .unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1);
+        let mut reveals = self
+            .reveal_rx
+            .take()
+            .unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1);
         // What broke the terminal, if it went away: the app then closes as
         // `q` closes it, without drawing, and returns this.
         let mut failed: Option<anyhow::Error> = None;
@@ -1059,6 +1100,7 @@ impl App {
             }
             self.confirm_in_view();
             self.mark_seen();
+            self.keys_taken.store(self.busy(), Ordering::Relaxed);
             self.set_unread_chats(self.chats.unread_chats());
             self.send_notification();
             if let Some(query) = self
@@ -1074,12 +1116,15 @@ impl App {
             // Before the frame, which may send images in their place, and
             // like it, not once writing to the terminal failed.
             if failed.is_none() {
-                self.images.send_deletions(terminal);
+                self.images.send_deletions(&mut stdout());
             }
             // A slide moves every row: shown half written, it would tear.
             let whole = self.feed.as_ref().is_some_and(Feed::sliding);
             if failed.is_none()
-                && let Err(e) = term::draw(terminal, whole, |frame| ui::draw(frame, &mut self))
+                && let Err(e) = term::draw(terminal, whole, |frame| {
+                    ui::draw(frame, &mut self);
+                    self.images.send_pictures(&mut stdout());
+                })
             {
                 failed = Some(e.into());
                 self.hang_up();
@@ -1100,7 +1145,8 @@ impl App {
             let deadline = self.quit_deadline;
             // Wakes up to take the toast down, to send notifications that
             // had to wait, to search once typing in the `s` picker pauses,
-            // and to move what's animated on.
+            // to ask again for a picture that failed, and to move what's
+            // animated on.
             let open = self.open.as_ref().map(|o| o.chat_id);
             let moving = self.motion.next_frame(Instant::now(), open);
             let sliding = self
@@ -1116,6 +1162,7 @@ impl App {
                 self.toast.as_ref().map(|t| t.until),
                 self.notifier.next_at(),
                 self.picker.as_ref().and_then(ChatPicker::search_at),
+                self.images.retry_at().map(Instant::from_std),
             ]
             .into_iter()
             .flatten()
@@ -1131,6 +1178,7 @@ impl App {
                 Some(event) = image_events.recv() => self.images.on_built(event),
                 Some(event) = players.recv() => self.on_player(event),
                 Some(event) = clipboard.recv() => self.on_clipboard(event),
+                Some(why) = reveals.recv() => self.status = Some(why),
                 Some(why) = rings.recv() => {
                     self.status = Some(format!("Can't play the sound for new messages: {why}"));
                 }
@@ -1155,7 +1203,7 @@ impl App {
         // The terminal would keep the images after tuimeta is gone.
         self.images.drop_all();
         if failed.is_none() {
-            self.images.send_deletions(terminal);
+            self.images.send_deletions(&mut stdout());
         }
         match failed {
             Some(e) => Err(e),
@@ -1287,6 +1335,9 @@ impl App {
             Event::Paste(_) if self.photo_view.is_some() => {
                 self.status = Some("Close the photo to paste".into());
             }
+            Event::Paste(_) if self.popup_up() => {
+                self.status = Some("Close the popup to paste".into());
+            }
             Event::Paste(text) if matches!(self.focus, Focus::Input | Focus::Messages) => {
                 self.on_paste(text)
             }
@@ -1387,6 +1438,8 @@ impl App {
                     self.exit = true;
                     return;
                 }
+                // No download ends any more: the status bar is for this.
+                self.stop_waiting(|_, _| true);
                 let why = format!(
                     "{}. Quit and start tuimeta again; helper.log says more",
                     text::clean(&why)
@@ -1416,6 +1469,7 @@ impl App {
                 self.chats.upsert(&info);
             }
             MetaEvent::ChatRemoved(chat_id) => {
+                self.stop_waiting(|chat, _| chat == chat_id);
                 self.chats.remove(chat_id);
                 if self.open.as_ref().is_some_and(|o| o.chat_id == chat_id) {
                     self.close_chat_popups();
@@ -1444,8 +1498,51 @@ impl App {
                 message,
             } => {
                 self.chats.on_message(&message);
+                for from in self.waiting.values_mut() {
+                    if from.remove(&(chat_id, Some(old_id))) {
+                        from.insert((chat_id, Some(message.id)));
+                    }
+                }
                 if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) {
+                    let file = |open: &OpenChat, id| open.messages.get(&id)?.file.clone();
+                    let old_file = file(open, old_id);
                     open.replace(old_id, &message);
+                    // Sent, its file may be another.
+                    let new_file = file(open, message.id);
+                    // What's open about it goes on being about it.
+                    if let Some(select) = self.text_select.as_mut()
+                        && select.message_id == old_id
+                    {
+                        select.message_id = message.id;
+                    }
+                    for id in self.menu_messages.iter_mut().filter(|id| **id == old_id) {
+                        *id = message.id;
+                    }
+                    for target in self.menu.iter_mut().flat_map(|m| &mut m.targets) {
+                        if let Target::Photo { message_id, .. } = target
+                            && *message_id == old_id
+                        {
+                            *message_id = message.id;
+                        }
+                        if let Target::Photo { file, .. } | Target::File(file) = target
+                            && old_file.as_ref().is_some_and(|old| old.id == file.id)
+                            && let Some(new) = &new_file
+                        {
+                            *file = new.clone();
+                        }
+                    }
+                    if let Some(view) = self.photo_view.as_mut()
+                        && (view.chat_id, view.message_id) == (chat_id, old_id)
+                    {
+                        view.message_id = message.id;
+                        let msg = open.messages.get(&message.id);
+                        if view.lost(chat_id, message.id, msg) {
+                            let zoom = view.zoom;
+                            self.photo_view = msg
+                                .and_then(|msg| PhotoView::of(chat_id, message.id, msg))
+                                .map(|view| PhotoView { zoom, ..view });
+                        }
+                    }
                 }
             }
             MetaEvent::MessageFailed {
@@ -1518,9 +1615,21 @@ impl App {
                 }
             }
             MetaEvent::Downloaded { file_id, path } => {
+                self.waiting.remove(&file_id);
                 if self.opening.remove(&file_id) {
                     match &path {
                         Some(path) => self.open_downloaded(path.clone()),
+                        None => self.status = Some("Download failed".into()),
+                    }
+                }
+                if self.revealing.remove(&file_id) {
+                    match &path {
+                        // Marked as from the internet first: from the file
+                        // manager it can be opened as Enter would.
+                        Some(path) => {
+                            mark_downloaded(path);
+                            self.reveal_downloaded(path);
+                        }
                         None => self.status = Some("Download failed".into()),
                     }
                 }
@@ -1746,6 +1855,15 @@ impl App {
         }
         let chats = &self.chats;
         self.jumps.forget(|id| gone(chats, id));
+        let of_it: HashSet<i64> = self
+            .waiting
+            .values()
+            .flatten()
+            .map(|&(chat, _)| chat)
+            .filter(|&chat| gone(chats, chat))
+            .collect();
+        self.stop_waiting(|chat, _| of_it.contains(&chat));
+        let chats = &self.chats;
         // Highlights are chat ids of the account.
         let highlighted: Vec<i64> = self
             .settings
@@ -1878,6 +1996,15 @@ impl App {
             {
                 self.photo_view = None;
             }
+            // Edited: what's selected may not be in it any more.
+            if self.text_select.as_ref().is_some_and(|s| {
+                s.chat_id == message.chat_id
+                    && s.message_id == message.id
+                    && msg.is_none_or(|m| m.source_text != s.source)
+            }) {
+                self.close_text_select();
+                self.status = Some("The message was edited: v selects again".into());
+            }
             self.just_changed(message.id);
         }
         self.notify(message);
@@ -1896,21 +2023,18 @@ impl App {
         {
             self.photo_view = None;
         }
+        self.stop_waiting(|chat, message| {
+            chat == chat_id && message.is_some_and(|id| message_ids.contains(&id))
+        });
+        // With a deleted message, the helper may end the download of a file
+        // another one has too, and say nothing of it. Asked again, it says
+        // whether the file still comes.
+        for &file in self.waiting.keys() {
+            self.meta.download(file);
+        }
         let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) else {
             return;
         };
-        let files: Vec<i32> = message_ids
-            .iter()
-            .filter_map(|id| open.messages.get(id))
-            .flat_map(|m| {
-                let file = m.file.as_ref().map(|f| f.id);
-                file.into_iter().chain(m.photo.as_ref().map(|p| p.file_id))
-            })
-            .collect();
-        for file in &files {
-            self.opening.remove(file);
-            self.copying.remove(file);
-        }
         let editing = open
             .editing
             .as_ref()
@@ -1928,7 +2052,7 @@ impl App {
             self.status = Some("The message you were editing was deleted".into());
         }
         let about = |id: Option<i64>| id.is_some_and(|id| message_ids.contains(&id));
-        if self.menu.is_some() && about(self.menu_message) {
+        if self.menu_messages.iter().any(|&id| about(Some(id))) {
             self.menu = None;
         }
         if about(self.delete_menu.as_ref().map(|m| m.message_id)) {
@@ -1936,6 +2060,50 @@ impl App {
         }
         if about(self.react_menu.as_ref().map(|m| m.message_id)) {
             self.react_menu = None;
+        }
+        if about(self.text_select.as_ref().map(|s| s.message_id)) {
+            self.text_select = None;
+        }
+    }
+
+    /// File `file_id` of the open chat or feed is to be opened, copied or
+    /// shown: downloaded, if it's the `first` time it's asked for so.
+    fn wait_for(&mut self, file_id: i32, first: bool) {
+        if let Some(here) = self.here() {
+            let message = self.open.as_ref().and_then(|open| {
+                let holds = |id: &i64| {
+                    let file = open.messages.get(id).and_then(|m| m.file.as_ref());
+                    file.is_some_and(|f| f.id == file_id)
+                };
+                // The one it was asked for on: another can hold it too.
+                let mut asked = open
+                    .cursor_id()
+                    .into_iter()
+                    .chain(self.menu_messages.clone());
+                asked
+                    .find(holds)
+                    .or_else(|| open.messages.keys().copied().find(holds))
+            });
+            let from = self.waiting.entry(file_id).or_default();
+            from.insert((here.chat_id, message));
+        }
+        // The helper answers at once if it's downloaded already.
+        if first {
+            self.meta.download(file_id);
+        }
+    }
+
+    /// Files only from what's `gone` (by chat, and by message if one has it)
+    /// won't come, and aren't wanted if they do.
+    fn stop_waiting(&mut self, gone: impl Fn(i64, Option<i64>) -> bool) {
+        let files = self.waiting.extract_if(|_, from| {
+            from.retain(|&(chat, message)| !gone(chat, message));
+            from.is_empty()
+        });
+        for (file, _) in files {
+            self.opening.remove(&file);
+            self.copying.remove(&file);
+            self.revealing.remove(&file);
         }
     }
 
@@ -2021,16 +2189,19 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return;
         }
+        let key = self.as_command(key);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // Not while typing: in Insert mode, the prompt, the picker's search,
         // or the PIN's popup (where it closes the popup, as in the others;
         // quitting as a PIN is checked would leave its exchange half done).
+        // Nor in the `v` popup, where it ends a selection, as in vim.
         if ctrl
             && key.code == KeyCode::Char('c')
             && self.focus != Focus::Input
             && self.prompt.is_none()
             && self.picker.is_none()
             && self.pin.is_none()
+            && self.text_select.is_none()
         {
             self.quit();
             return;
@@ -2044,6 +2215,7 @@ impl App {
             Screen::Main if self.settings_menu.is_some() => self.on_settings_key(key, ctrl),
             Screen::Main if self.delete_menu.is_some() => self.on_delete_key(key),
             Screen::Main if self.react_menu.is_some() => self.on_react_key(key, ctrl),
+            Screen::Main if self.text_select.is_some() => self.on_select_key(key, ctrl),
             Screen::Main if self.menu.is_some() => self.on_menu_key(key),
             Screen::Main if self.picker.is_some() => self.on_picker_key(key, ctrl),
             Screen::Main if self.resizing.is_some() => self.on_resize_key(key, ctrl),
@@ -2059,6 +2231,40 @@ impl App {
         // up won't open over it.
         if self.busy() {
             self.finding = None;
+        }
+    }
+
+    /// A key as a command reads it. A terminal may report a shifted letter
+    /// as the small one with a Shift modifier: it's the capital it types, so
+    /// Shift-q doesn't quit as `q` does. And Russian and Ukrainian keycaps
+    /// read as their QWERTY twins, so moves and commands work in whichever
+    /// layout is on.
+    /// Typing (Insert mode, the prompt, the picker, the PIN, an emoji search,
+    /// the login) gets the letters as they are, but for the ones with Ctrl,
+    /// which type nothing.
+    fn as_command(&self, key: KeyEvent) -> KeyEvent {
+        let typing = matches!(self.screen, Screen::Login(_))
+            || self.prompt.is_some()
+            || self.picker.is_some()
+            || self.pin.is_some()
+            || self.react_menu.as_ref().is_some_and(|m| m.query.is_some())
+            || self.focus == Focus::Input;
+        let KeyCode::Char(c) = key.code else {
+            return key;
+        };
+        let held = |modifier| key.modifiers.contains(modifier);
+        // Not AltGr, which some terminals report as Ctrl and Alt, and which
+        // types.
+        let ctrl = held(KeyModifiers::CONTROL) && !held(KeyModifiers::ALT);
+        let c = match () {
+            _ if ctrl => qwerty(c),
+            _ if typing => c,
+            _ if held(KeyModifiers::SHIFT) => qwerty(c.to_uppercase().next().unwrap_or(c)),
+            _ => qwerty(c),
+        };
+        KeyEvent {
+            code: KeyCode::Char(c),
+            ..key
         }
     }
 
@@ -2382,12 +2588,15 @@ impl App {
             (Focus::Messages, KeyCode::Char('r')) => self.reply_to_selected(),
             (Focus::Messages, KeyCode::Char('e')) => self.edit_selected(),
             (Focus::Messages, KeyCode::Char('y')) => self.copy_selected(),
+            (Focus::Messages, KeyCode::Char('v')) if !ctrl => self.open_text_select(),
+            (Focus::Messages, KeyCode::Char('O')) => self.reveal_selected_file(),
             (Focus::Messages, KeyCode::Char('a')) => self.open_prompt(PromptKind::Attach),
             (Focus::Messages, KeyCode::Char('p')) => self.paste_clipboard(),
             (Focus::Messages, KeyCode::Char('d')) if pending_g => self.go_to_replied(),
             (Focus::Messages, KeyCode::Char('d')) => self.open_delete_menu(),
             (Focus::Messages, KeyCode::Char('R')) => self.open_react_menu(),
             (Focus::Messages, KeyCode::Char('X')) => self.remove_reaction(),
+            (Focus::Messages, KeyCode::Char('Q')) => self.close_open_chat(),
             (Focus::Chats, KeyCode::Enter) => self.open_selected_chat(),
             (Focus::Chats, KeyCode::Char(c)) if c == to_chat => self.open_selected_chat(),
             (Focus::Chats, KeyCode::Char('i')) => {
@@ -3004,8 +3213,11 @@ impl App {
 
     /// Opens a chat. Ctrl-o comes back to the chat before.
     fn open_chat(&mut self, chat_id: i64) {
-        if let Some(here) = self.here().filter(|h| h.chat_id != chat_id) {
-            self.jumps.leave(here);
+        match self.here() {
+            Some(here) if here.chat_id != chat_id => self.jumps.leave(here),
+            Some(_) => {}
+            // Closed with `Q` and opened again: it's come back to.
+            None => self.jumps.returned(chat_id),
         }
         self.enter_chat(chat_id);
     }
@@ -3088,8 +3300,26 @@ impl App {
         self.menu = None;
         self.delete_menu = None;
         self.react_menu = None;
+        self.text_select = None;
         self.photo_view = None;
         self.close_comments();
+    }
+
+    /// `Q`: closes the open chat or feed, leaving only the chat list on
+    /// screen. Ctrl-o comes back to it, and a feed is kept as it was, as when
+    /// another chat opens.
+    fn close_open_chat(&mut self) {
+        let Some(here) = self.here() else {
+            return;
+        };
+        // A linked post isn't kept: Ctrl-o goes to where it was opened from.
+        if self.feed.as_ref().is_none_or(|f| f.linked.is_none()) {
+            self.jumps.leave(here);
+        }
+        self.close_chat_popups();
+        self.leave_chat();
+        self.composer = new_composer();
+        self.focus = Focus::Chats;
     }
 
     /// Leaves the chat open: you stop typing in it.
@@ -3130,32 +3360,38 @@ impl App {
         };
         let file = msg.file.clone().map(|file| file_target(id, msg, file));
         let mut targets: Vec<Target> = file.into_iter().collect();
-        targets.extend(msg.links.iter().cloned().map(Target::Link));
+        // In an album, the caption and its links are on one part, which may
+        // not be the one under the cursor.
+        let Some((caption, captioned)) = open.caption_holder() else {
+            return;
+        };
+        targets.extend(captioned.links.iter().cloned().map(Target::Link));
         // A message that came in or changed a moment ago, maybe just as the
         // key went down, isn't what the user meant to open.
-        let just_changed = self
-            .changed
-            .get(&id)
-            .is_some_and(|at| at.elapsed() < CONFIRM_GRACE);
+        let just_changed = [id, caption].iter().any(|id| {
+            self.changed
+                .get(id)
+                .is_some_and(|at| at.elapsed() < CONFIRM_GRACE)
+        });
         match targets.len() {
             0 => self.status = Some("Nothing to open in this message".into()),
             _ if just_changed => {
                 self.status =
                     Some("It just came in or changed: press Enter again to open it".into());
             }
-            _ => self.open_or_pick(Some(id), MenuAction::Open, targets),
+            _ => self.open_or_pick(&[id, caption], MenuAction::Open, targets),
         }
     }
 
-    /// The menu of what to open or copy in message `id` (`None` for a feed's
-    /// post or comment), the first item picked.
-    fn show_menu(&mut self, id: Option<i64>, action: MenuAction, targets: Vec<Target>) {
+    /// The menu of what to open or copy in the messages `about` (none for a
+    /// feed's post or comment), the first item picked.
+    fn show_menu(&mut self, about: &[i64], action: MenuAction, targets: Vec<Target>) {
         self.menu = Some(PickMenu {
             action,
             targets,
             selected: 0,
         });
-        self.menu_message = id;
+        self.menu_messages = about.to_vec();
     }
 
     /// `r`: answer the message under the cursor. Goes straight to Insert mode,
@@ -3550,10 +3786,8 @@ impl App {
         match target {
             Target::Photo { message_id, file } => self.view_photo(message_id, file),
             Target::File(file) => {
-                // The helper answers at once if the file is already downloaded.
-                if self.opening.insert(file.id) {
-                    self.meta.download(file.id);
-                }
+                let first = self.opening.insert(file.id);
+                self.wait_for(file.id, first);
             }
             Target::Link(link) => match feed::post_link(&link.url)
                 .filter(|post| self.ready_networks().contains(&post.network))
@@ -3580,8 +3814,8 @@ impl App {
     }
 
     /// Opens or copies the one target there is, or puts up a menu asking
-    /// which, about message `about` of the open chat (`None` for a feed's).
-    fn open_or_pick(&mut self, about: Option<i64>, action: MenuAction, mut targets: Vec<Target>) {
+    /// which, about messages `about` of the open chat (none for a feed's).
+    fn open_or_pick(&mut self, about: &[i64], action: MenuAction, mut targets: Vec<Target>) {
         match (targets.len(), action) {
             (0, _) => {}
             (1, MenuAction::Open) => self.open_target(targets.remove(0)),
@@ -3750,13 +3984,7 @@ impl App {
             self.open_externally(&path);
             return;
         }
-        // The file name is the sender's.
-        let name = text::clean(
-            &Path::new(&path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        );
+        let name = file_name(&path);
         // A slow download can finish while you're busy with something else:
         // a warning popping up then would take keys meant for that.
         if self.busy() {
@@ -3775,9 +4003,11 @@ impl App {
         ));
     }
 
-    /// A popup, a prompt or the composer is taking keys.
+    /// A popup, a prompt, the composer or the login screen is taking keys.
     fn busy(&self) -> bool {
-        self.popup_over_chat() || self.focus == Focus::Input
+        self.popup_over_chat()
+            || self.focus == Focus::Input
+            || matches!(self.screen, Screen::Login(_))
     }
 
     /// A modal layer is up over the chat: a confirm, menu, picker, prompt,
@@ -3803,6 +4033,7 @@ impl App {
             || self.settings_menu.is_some()
             || self.delete_menu.is_some()
             || self.react_menu.is_some()
+            || self.text_select.is_some()
             || self.photo_view.is_some()
             || self.menu.is_some()
             || self.picker.is_some()
@@ -4089,15 +4320,130 @@ impl App {
         else {
             return;
         };
+        // In an album, the caption and its links are on one part, which may
+        // not be the one under the cursor; the photo is the cursor's.
+        let Some((caption, captioned)) = open.caption_holder() else {
+            return;
+        };
         let mut targets = Vec::new();
-        if !msg.source_text.is_empty() {
-            targets.push(Target::Text(msg.source_text.clone(), "Whole message"));
+        if !captioned.source_text.is_empty() {
+            targets.push(Target::Text(captioned.source_text.clone(), "Whole message"));
         }
-        targets.extend(msg.links.iter().cloned().map(Target::Link));
+        targets.extend(captioned.links.iter().cloned().map(Target::Link));
         targets.extend(msg.file.clone().map(Target::File));
         match targets.len() {
             0 => self.status = Some("Nothing to copy in this message".into()),
-            _ => self.open_or_pick(Some(id), MenuAction::Copy, targets),
+            _ => self.open_or_pick(&[id, caption], MenuAction::Copy, targets),
+        }
+    }
+
+    /// `O`: the file of the message under the cursor shows in the file
+    /// manager, picked where the manager takes the hint. Downloaded first if
+    /// it isn't here yet; never opened.
+    fn reveal_selected_file(&mut self) {
+        let Some(open) = self.open.as_ref() else {
+            return;
+        };
+        let file = open
+            .cursor_id()
+            .and_then(|id| open.messages.get(&id))
+            .and_then(|m| m.file.as_ref())
+            .map(|f| f.id);
+        let Some(file) = file else {
+            self.status = Some("No file in this message".into());
+            return;
+        };
+        let first = self.revealing.insert(file);
+        self.wait_for(file, first);
+    }
+
+    /// A file finished downloading for `O`. The file manager takes the keys
+    /// as it comes up: not while they're going into a message or a popup.
+    fn reveal_downloaded(&mut self, path: &str) {
+        let again = format!(
+            "{} downloaded: press O on it again to show it",
+            file_name(path)
+        );
+        if self.busy() {
+            self.status = Some(again);
+            return;
+        }
+        // Tests don't bring up windows on the desktop.
+        if cfg!(test) {
+            return;
+        }
+        let (path, tell) = (path.to_string(), self.reveal_tx.clone());
+        let keys_taken = self.keys_taken.clone();
+        std::thread::spawn(move || {
+            let free = || !keys_taken.load(Ordering::Relaxed);
+            let _ = match reveal_in_file_manager(&path, free) {
+                Ok(true) => Ok(()),
+                Ok(false) => tell.send(again),
+                Err(e) => tell.send(format!("Couldn't show it in the file manager: {e}")),
+            };
+        });
+    }
+
+    /// `v`: the text of the message under the cursor in a popup, to select
+    /// part of it with vim's motions and copy that. In an album, the part
+    /// with the caption, as for `e`.
+    fn open_text_select(&mut self) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some((id, msg)) = open.caption_holder() else {
+            return;
+        };
+        if msg.source_text.is_empty() {
+            self.status = Some("No text to select in this message".into());
+            return;
+        }
+        let mut select = TextSelect::new(open.chat_id, id, msg.source_text.clone());
+        select.following = open.selected.is_none();
+        self.text_select = Some(select);
+        // The cursor stays on it, rather than go on to what arrives behind
+        // the popup, unseen.
+        open.selected = open.cursor_id();
+    }
+
+    /// Closes the `v` popup. A chat that was following its newest message
+    /// goes on to, if nothing came meanwhile.
+    fn close_text_select(&mut self) {
+        let following = self.text_select.take().is_some_and(|s| s.following);
+        if let Some(open) = self.open.as_mut()
+            && following
+            && open.at_newest
+            && open.selected == open.messages.keys().next_back().copied()
+        {
+            open.selected = None;
+        }
+    }
+
+    /// The `v` popup: vim's motions move the cursor, `v` starts or drops a
+    /// selection, and `y` copies it and closes the popup.
+    fn on_select_key(&mut self, key: KeyEvent, ctrl: bool) {
+        let Some(select) = self.text_select.as_mut() else {
+            return;
+        };
+        if let Some(motion) = select::motion(key.code, ctrl) {
+            select.go(motion);
+            return;
+        }
+        let escape = key.code == KeyCode::Esc || ctrl && key.code == KeyCode::Char('c');
+        match key.code {
+            _ if escape && select.selecting() => select.cancel(),
+            _ if escape => self.close_text_select(),
+            _ if ctrl => {}
+            KeyCode::Char('v') => select.toggle(),
+            KeyCode::Char('q') => self.close_text_select(),
+            KeyCode::Char('y') => match select.selected().map(|t| text::clean(&t)) {
+                Some(text) => {
+                    self.close_text_select();
+                    self.copy_target(Target::Text(text, "Selected text"));
+                }
+                None => self.status = Some("Nothing selected: v starts a selection".into()),
+            },
+            _ => {}
         }
     }
 
@@ -4117,9 +4463,8 @@ impl App {
                 ..
             } => {
                 let id = file.id;
-                if self.copying.insert(id, file).is_none() {
-                    self.meta.download(id);
-                }
+                let first = self.copying.insert(id, file).is_none();
+                self.wait_for(id, first);
                 return;
             }
             Target::Media { .. } | Target::Replies(_) => return,
@@ -4212,7 +4557,7 @@ impl App {
     /// `p` and Ctrl-v: what's on the system clipboard goes in the message,
     /// once it's been read off the UI thread (`on_pasted`).
     fn paste_clipboard(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.open.as_ref().filter(|_| !self.pasting) else {
             return;
         };
         self.clipboard.paste(open.chat_id);
@@ -4235,9 +4580,9 @@ impl App {
             self.status = Some("The paste came after you left the messages: p pastes again".into());
             return;
         }
-        // Nor under the photo viewer or the PIN's popup, out of sight: one
-        // read as the PIN's popup opened may well be the PIN.
-        if self.photo_view.is_some() || self.pin.is_some() {
+        // Nor under the photo viewer or a popup, out of sight: one read as
+        // the PIN's popup opened may well be the PIN.
+        if self.popup_up() {
             self.status = Some(if self.photo_view.is_some() {
                 "The paste came while a photo was open: p pastes again".into()
             } else {
@@ -4878,7 +5223,7 @@ impl App {
             }
             KeyCode::Esc if self.playing.is_some() => self.stop_video(),
             KeyCode::Esc if linked => self.back_to_feed(),
-            KeyCode::Char('q' | '?' | ':' | 's' | 'g') | KeyCode::Esc | KeyCode::Tab => {
+            KeyCode::Char('q' | 'Q' | '?' | ':' | 's' | 'g') | KeyCode::Esc | KeyCode::Tab => {
                 return false;
             }
             KeyCode::Char(c) if c == to_list => return false,
@@ -5130,9 +5475,9 @@ impl App {
         match unopenable {
             Some(why) => {
                 self.status = Some(why);
-                self.show_menu(None, MenuAction::Open, targets);
+                self.show_menu(&[], MenuAction::Open, targets);
             }
-            None => self.open_or_pick(None, MenuAction::Open, targets),
+            None => self.open_or_pick(&[], MenuAction::Open, targets),
         }
     }
 
@@ -5302,7 +5647,7 @@ impl App {
             self.status = Some(format!("Nothing to copy in this {}", comments.one()));
             return;
         }
-        self.open_or_pick(None, MenuAction::Copy, targets);
+        self.open_or_pick(&[], MenuAction::Copy, targets);
     }
 
     /// The posts were replaced a moment ago, maybe just as `again` went
@@ -5381,7 +5726,7 @@ impl App {
             self.status = Some("Nothing to copy in this post".into());
             return;
         }
-        self.open_or_pick(None, MenuAction::Copy, targets);
+        self.open_or_pick(&[], MenuAction::Copy, targets);
     }
 
     /// `c`: the selected post's comments (Threads' replies), in a pane on
@@ -5424,7 +5769,7 @@ impl App {
         self.comments_focus = false;
         // A menu about a post or a comment (no chat's message) is about
         // what's going: its post replaced, or its comments closed.
-        if self.menu_message.is_none() {
+        if self.menu_messages.is_empty() {
             self.menu = None;
         }
         // A comment's video goes with its comment.
@@ -5537,7 +5882,7 @@ impl App {
             KeyCode::Char('f') => self.full_screen_comment_video(),
             KeyCode::Esc | KeyCode::Char('c') => self.close_comments(),
             KeyCode::Char(c) if c == to_list => return false,
-            KeyCode::Char('q' | '?' | ':' | 's') | KeyCode::Tab => return false,
+            KeyCode::Char('q' | 'Q' | '?' | ':' | 's') | KeyCode::Tab => return false,
             _ => {}
         }
         true
@@ -5930,6 +6275,137 @@ pub fn new_composer() -> TextArea<'static> {
     composer
 }
 
+/// Shows `path`, a file the helper downloaded, in the file manager rather
+/// than opening it: picked in Finder (`open -R`) and Explorer (`/select`),
+/// and where a manager answers org.freedesktop.FileManager1 (Nautilus,
+/// Dolphin, Nemo…); elsewhere its folder opens. Never through a shell. A
+/// manager D-Bus has to start answers the call that woke it with a mere
+/// "started", losing what it was told to show: so it's started first, then
+/// told. All this takes a while: it's for a thread of its own. False if by
+/// then the keys weren't `free`, for a window to take them.
+fn reveal_in_file_manager(path: &str, free: impl Fn() -> bool) -> std::io::Result<bool> {
+    use std::process::{Command, Stdio};
+    let run = |command: &mut Command| {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    #[cfg(target_os = "macos")]
+    let shown =
+        run(Command::new("/usr/bin/open").arg("-R").arg(path)).is_ok_and(|status| status.success());
+    #[cfg(windows)]
+    let shown = {
+        use std::os::windows::process::CommandExt;
+        // Explorer reads its own quoting, not Rust's: Windows paths hold no
+        // quote. It says it failed even when it showed the file.
+        run(Command::new("explorer").raw_arg(format!("/select,\"{path}\""))).is_ok()
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let shown = {
+        let uri = format!("file://{}", percent_encode(path));
+        let dbus = |args: &[&str]| {
+            run(Command::new("dbus-send")
+                .args(["--session", "--print-reply"])
+                .args(args))
+            .is_ok_and(|status| status.success())
+        };
+        let started = dbus(&[
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.StartServiceByName",
+            "string:org.freedesktop.FileManager1",
+            "uint32:0",
+        ]);
+        if !free() {
+            return Ok(false);
+        }
+        started
+            && dbus(&[
+                "--dest=org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                &format!("array:string:{uri}"),
+                "string:",
+            ])
+    };
+    match Path::new(path).parent() {
+        Some(_) if !shown && !free() => Ok(false),
+        Some(dir) if !shown => open::that_detached(dir).map(|()| true),
+        _ => Ok(true),
+    }
+}
+
+/// The path part of a `file://` URI: bytes outside a small safe set as
+/// %XX, since the file manager's D-Bus door takes a URI, not a path.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+fn percent_encode(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b'~' => {
+                out.push(char::from(b));
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// What a key of a Russian (ЙЦУКЕН) or Ukrainian layout types in QWERTY,
+/// with Shift for a capital; anything else as it is.
+fn qwerty(c: char) -> char {
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    let mapped = match lower {
+        'й' => 'q',
+        'ц' => 'w',
+        'у' => 'e',
+        'к' => 'r',
+        'е' => 't',
+        'н' => 'y',
+        'г' => 'u',
+        'ш' => 'i',
+        'щ' => 'o',
+        'з' => 'p',
+        'х' => '[',
+        'ъ' | 'ї' => ']',
+        'ё' => '`',
+        'ф' => 'a',
+        'ы' | 'і' => 's',
+        'в' => 'd',
+        'а' => 'f',
+        'п' => 'g',
+        'р' => 'h',
+        'о' => 'j',
+        'л' => 'k',
+        'д' => 'l',
+        'ж' => ';',
+        'э' | 'є' => '\'',
+        'я' => 'z',
+        'ч' => 'x',
+        'с' => 'c',
+        'м' => 'v',
+        'и' => 'b',
+        'т' => 'n',
+        'ь' => 'm',
+        'б' => ',',
+        'ю' => '.',
+        _ => return c,
+    };
+    match mapped {
+        _ if !c.is_uppercase() => mapped,
+        '[' => '{',
+        ']' => '}',
+        '`' => '~',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        letter => letter.to_ascii_uppercase(),
+    }
+}
+
 /// Seconds since 1970, like the dates the helper gives.
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -6012,6 +6488,93 @@ mod tests {
             serde_json::json!({"id": id, "chat_id": chat_id, "sender_id": 2,
             "date": unix_now(), "text": text}),
         )
+    }
+
+    #[test]
+    fn q_shifted_closes_the_chat_leaving_the_list() {
+        let mut app = test_app("qclose");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.composer.insert_str("half written");
+        press(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        assert!(app.open.is_none(), "nothing open on the right");
+        assert_eq!(app.focus, Focus::Chats);
+        assert!(app.composer.is_empty(), "its draft went with it");
+        assert!(app.quit_deadline.is_none(), "not quitting");
+        // Ctrl-o comes back to it.
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(app.open.as_ref().map(|o| o.chat_id), Some(chat_id));
+        press(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        assert!(app.open.is_none());
+        // Opened again by hand, Ctrl-o goes on to the place before it.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.open.as_ref().map(|o| o.chat_id), Some(chat_id));
+        assert!(!app.jumps.can_go_back());
+        press(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        // Nothing open: Q does nothing, and nothing breaks drawing.
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        screen(&mut app);
+    }
+
+    #[test]
+    fn q_closes_a_feed_too_and_keeps_it_to_come_back_to() {
+        let mut app = test_app("qclose-feed");
+        open_the_feed(&mut app);
+        assert!(app.feed.is_some());
+        press(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        assert!(app.feed.is_none());
+        assert_eq!(app.focus, Focus::Chats);
+        assert!(app.feeds_kept.contains_key(&Network::Instagram));
+    }
+
+    #[test]
+    fn a_shifted_letter_reported_as_the_small_one_is_the_capital() {
+        // Some terminals report Shift-q as `q` with a Shift modifier: the
+        // capital it types is meant, not `q`, which quits.
+        let mut app = test_app("shiftletter");
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::SHIFT);
+        assert!(app.open.is_none(), "closed as Q closes");
+        assert!(app.quit_deadline.is_none(), "not quit as q quits");
+
+        // `й` sits on `q`: Shift-й is Q too, whichever layout is on.
+        let mut app = test_app("shiftcyr");
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('й'), KeyModifiers::SHIFT);
+        assert!(app.open.is_none(), "closed as Q closes");
+        assert!(app.quit_deadline.is_none());
+    }
+
+    #[test]
+    fn cyrillic_keycaps_move_as_their_qwerty_twins_but_type_as_they_are() {
+        let mut app = test_app("cyrillic");
+        app.focus = Focus::Messages;
+        let before = app.open.as_ref().unwrap().cursor_id();
+        // `л` is on `k`: one message older.
+        press(&mut app, KeyCode::Char('л'), KeyModifiers::NONE);
+        assert_ne!(app.open.as_ref().unwrap().cursor_id(), before);
+        // `ш` is on `i`: Insert mode, where it's typed as it is.
+        press(&mut app, KeyCode::Char('ш'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Input);
+        press(&mut app, KeyCode::Char('л'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        assert_eq!(app.composer.lines(), ["лQ"]);
+        assert!(app.open.is_some());
+        // `Ж` is on `:`.
+        let mut typing = test_app("cyrillic-command");
+        press(&mut typing, KeyCode::Char('Ж'), KeyModifiers::SHIFT);
+        assert!(typing.prompt.is_some());
+        // Ukrainian's `і` is where Russian's `ы` is.
+        assert_eq!([qwerty('і'), qwerty('Ї')], ['s', '}']);
+        // Nothing is typed with Ctrl: `с` is on `c`, back to Normal mode,
+        // and there it quits.
+        let ctrl = KeyModifiers::CONTROL;
+        press(&mut app, KeyCode::Char('с'), ctrl);
+        assert_eq!(app.focus, Focus::Messages);
+        assert!(!app.exit && app.quit_deadline.is_none());
+        press(&mut app, KeyCode::Char('с'), ctrl);
+        assert!(app.exit || app.quit_deadline.is_some());
     }
 
     #[test]
@@ -8081,7 +8644,7 @@ mod tests {
         press(&mut app, KeyCode::Enter, none);
         assert_eq!(app.status.as_deref(), Some(wait));
         assert!(app.confirm.is_none() && app.menu.is_none());
-        assert_eq!(sent_with(&app, "download").len(), 1, "nothing more");
+        assert_eq!(app.waiting.len(), 1, "nothing more");
     }
 
     #[test]
@@ -8118,6 +8681,11 @@ mod tests {
             message_ids: vec![SUNNY_IN_DEMO],
         });
         assert!(app.menu.is_some() && app.opening.contains(&4601));
+        assert_eq!(
+            sent_with(&app, "download").len(),
+            downloads + 1,
+            "whether it still comes"
+        );
 
         app.on_meta(MetaEvent::MessagesDeleted {
             chat_id,
@@ -8130,7 +8698,7 @@ mod tests {
             path: Some("/nonexistent/report.exe".into()),
         });
         assert!(app.confirm.is_none(), "nothing opens");
-        assert_eq!(sent_with(&app, "download").len(), downloads);
+        assert_eq!(sent_with(&app, "download").len(), downloads + 1);
 
         // Its reaction popup and an edit of it close too.
         let mine = app.open.as_ref().unwrap().newest_id().unwrap();
@@ -8198,6 +8766,463 @@ mod tests {
             label: "Photo".into(),
             photo: true,
         });
+    }
+
+    #[test]
+    fn a_path_given_to_the_file_manager_is_a_uri_with_nothing_it_could_misread() {
+        assert_eq!(
+            percent_encode("/home/me/a b#?%,é.pdf"),
+            "/home/me/a%20b%23%3F%25%2C%C3%A9.pdf"
+        );
+    }
+
+    #[test]
+    fn shift_o_downloads_a_file_to_show_it_in_the_file_manager_never_opening_it() {
+        let mut app = test_app("reveal");
+        app.focus = Focus::Messages;
+        let id = with_text(&mut app, "");
+        let none = KeyModifiers::NONE;
+        press(&mut app, KeyCode::Char('O'), none);
+        assert_eq!(app.status.as_deref(), Some("No file in this message"));
+        assert!(sent_with(&app, "download").is_empty());
+
+        make_photo(&mut app, id, 70);
+        press(&mut app, KeyCode::Char('O'), none);
+        press(&mut app, KeyCode::Char('O'), none);
+        assert_eq!(sent_with(&app, "download").len(), 1, "asked once");
+        assert_eq!(sent_with(&app, "download")[0]["file_id"], 71);
+        assert!(app.revealing.contains(&71) && app.opening.is_empty());
+        app.on_meta(MetaEvent::Downloaded {
+            file_id: 71,
+            path: Some("/nonexistent/photo.jpg".into()),
+        });
+        assert!(app.revealing.is_empty() && app.confirm.is_none());
+        assert_eq!(app.status, None);
+
+        // Done while you write: the file manager doesn't take the keys.
+        press(&mut app, KeyCode::Char('O'), none);
+        let rows = screen(&mut app);
+        assert!(rows[19].contains("Downloading"), "{:?}", rows[19]);
+        press(&mut app, KeyCode::Char('i'), none);
+        app.on_meta(MetaEvent::Downloaded {
+            file_id: 71,
+            path: Some("/nonexistent/photo.jpg".into()),
+        });
+        assert_eq!(
+            app.status.as_deref(),
+            Some("photo.jpg downloaded: press O on it again to show it")
+        );
+        press(&mut app, KeyCode::Esc, none);
+        // Nor over the login screen.
+        press(&mut app, KeyCode::Char('O'), none);
+        command(&mut app, "login");
+        assert!(matches!(app.screen, Screen::Login(_)) && app.busy());
+        app.status = None;
+        app.on_meta(MetaEvent::Downloaded {
+            file_id: 71,
+            path: Some("/nonexistent/photo.jpg".into()),
+        });
+        assert!(app.status.take().is_some_and(|s| s.contains("press O")));
+        press(&mut app, KeyCode::Esc, none);
+        assert!(matches!(app.screen, Screen::Main));
+
+        // Its message deleted while downloading: nothing is shown.
+        press(&mut app, KeyCode::Char('O'), none);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.on_meta(MetaEvent::MessagesDeleted {
+            chat_id,
+            message_ids: vec![id],
+        });
+        assert!(app.revealing.is_empty());
+    }
+
+    #[test]
+    fn a_download_isnt_waited_for_once_what_its_from_is_gone() {
+        let mut app = test_app("waiting-gone");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let id = with_text(&mut app, "");
+        make_photo(&mut app, id, 70);
+        let logged_out = |network| MetaEvent::Account {
+            network,
+            state: AccountState::LoggedOut,
+            user_id: None,
+            name: None,
+            error: None,
+        };
+        let deleted = |message_ids| MetaEvent::MessagesDeleted {
+            chat_id,
+            message_ids,
+        };
+        let photo = MediaFile {
+            id: 71,
+            label: "Photo".into(),
+            photo: true,
+        };
+        let wait = |app: &mut App| {
+            press(app, KeyCode::Char('O'), KeyModifiers::NONE);
+            app.open_target(Target::File(photo.clone()));
+            app.copy_target(Target::File(photo.clone()));
+            assert_eq!(app.waiting[&71], HashSet::from([(chat_id, Some(id))]));
+            app.status = Some("news".into());
+        };
+        let waits = |app: &mut App| {
+            let status = screen(app).pop().unwrap();
+            let any = [
+                app.opening.contains(&71),
+                app.copying.contains_key(&71),
+                app.revealing.contains(&71),
+                app.waiting.contains_key(&71),
+                status.contains("Downloading"),
+            ];
+            assert!(any.iter().all(|&w| w == any[0]), "{any:?}: {status:?}");
+            any[0]
+        };
+        // Deleted, its chat closed meanwhile.
+        wait(&mut app);
+        press(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        app.on_meta(deleted(vec![id + 1]));
+        app.on_meta(logged_out(Network::Instagram));
+        assert!(waits(&mut app), "neither was what it's from");
+        app.on_meta(deleted(vec![id]));
+        assert!(!waits(&mut app));
+
+        // Sent twice, what's waited for is the one it was asked for on.
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let mut again = message(serde_json::json!({"id": id + 256, "chat_id": chat_id,
+            "sender_id": 2, "date": unix_now(), "text": ""}));
+        for at in [id, id + 256] {
+            again.id = at;
+            app.on_meta(MetaEvent::Message(Box::new(again.clone())));
+            make_photo(&mut app, at, 70);
+        }
+        for (asked, other) in [(id, id + 256), (id + 256, id)] {
+            app.open.as_mut().unwrap().selected = Some(asked);
+            press(&mut app, KeyCode::Char('O'), KeyModifiers::NONE);
+            let only = HashSet::from([(chat_id, Some(asked))]);
+            assert_eq!(app.waiting[&71], only, "not {other}");
+            // The other one deleted, the helper may have called it off: it's
+            // asked whether the file still comes.
+            let asks = sent_with(&app, "download").len();
+            app.on_meta(MetaEvent::MessagesDeleted {
+                chat_id: chat_id + 1,
+                message_ids: vec![other],
+            });
+            assert!(app.waiting.contains_key(&71));
+            assert_eq!(sent_with(&app, "download").len(), asks + 1);
+            // Asked for on that one too, it's wanted until both are gone.
+            app.open.as_mut().unwrap().selected = Some(other);
+            press(&mut app, KeyCode::Char('O'), KeyModifiers::NONE);
+            assert_eq!(sent_with(&app, "download").len(), asks + 1, "once");
+            app.stop_waiting(|_, message| message == Some(asked));
+            assert!(app.revealing.contains(&71));
+            app.stop_waiting(|_, message| message == Some(other));
+            assert!(app.revealing.is_empty() && app.waiting.is_empty());
+        }
+
+        // Its network logged out of, or the helper gone.
+        for event in [
+            logged_out(Network::Messenger),
+            MetaEvent::ChatRemoved(chat_id),
+            MetaEvent::Gone("stopped".into()),
+        ] {
+            let mut app = test_app("waiting-ended");
+            app.focus = Focus::Messages;
+            let id = with_text(&mut app, "");
+            make_photo(&mut app, id, 70);
+            wait(&mut app);
+            app.on_meta(event);
+            assert!(!waits(&mut app));
+        }
+    }
+
+    #[test]
+    fn a_photo_being_opened_as_it_gets_sent_still_opens_in_the_viewer() {
+        let mut app = test_app("photo-sent");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let yours = |id: i64, state: &str, file_id: i32| {
+            Box::new(message(serde_json::json!({"id": id, "chat_id": chat_id,
+                "sender_id": 1, "outgoing": true, "date": unix_now(),
+                "text": "see https://x.dev", "state": state,
+                "media": {"kind": "photo", "file_id": file_id,
+                    "width": 800, "height": 600, "name": "photo.jpg"}})))
+        };
+        let (old_id, id) = (1 << 61, (1 << 61) + 5);
+        app.on_meta(MetaEvent::Message(yours(old_id, "pending", 70)));
+        settled(&mut app, old_id);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.menu.is_some(), "the photo and the link");
+        app.on_meta(MetaEvent::MessageSent {
+            chat_id,
+            old_id,
+            message: yours(id, "sent", 75),
+        });
+        let targets = &app.menu.as_ref().expect("still up").targets;
+        assert!(
+            matches!(&targets[0], Target::Photo { file, .. } if file.id == 75),
+            "the file as it was sent"
+        );
+        press(&mut app, KeyCode::Char('1'), KeyModifiers::NONE);
+        assert!(app.opening.is_empty(), "not in another app");
+        assert_eq!(app.photo_view.as_ref().map(|v| v.message_id), Some(id));
+
+        // Sent while in the viewer: it goes on being about it.
+        let view = app.photo_view.as_mut().unwrap();
+        view.zoom_out();
+        let zoom = view.zoom;
+        app.on_meta(MetaEvent::MessageSent {
+            chat_id,
+            old_id: id,
+            message: yours(id + 5, "sent", 80),
+        });
+        let view = app.photo_view.as_ref().expect("still shown");
+        assert_eq!(
+            (view.message_id, view.photo.file_id, view.zoom),
+            (id + 5, 80, zoom)
+        );
+        app.on_meta(MetaEvent::MessagesDeleted {
+            chat_id,
+            message_ids: vec![id + 5],
+        });
+        assert!(app.photo_view.is_none());
+    }
+
+    /// The open chat's newest message, under the cursor, its text `text`.
+    fn with_text(app: &mut App, text: &str) -> i64 {
+        let open = app.open.as_mut().unwrap();
+        let id = *open.messages.keys().next_back().unwrap();
+        let msg = open.messages.get_mut(&id).unwrap();
+        msg.source_text = text.into();
+        msg.album = 0;
+        open.selected = Some(id);
+        id
+    }
+
+    #[test]
+    fn v_shows_the_text_to_pick_out_part_of_it_with_vim_motions() {
+        let mut app = test_app("select");
+        app.focus = Focus::Messages;
+        with_text(&mut app, "meet at the old station");
+        let none = KeyModifiers::NONE;
+        press(&mut app, KeyCode::Char('v'), none);
+        let rows = screen(&mut app);
+        assert!(rows.iter().any(|r| r.contains("Select text")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("meet at the old station")));
+        assert!(rows[19].contains("v start selecting"), "{:?}", rows[19]);
+
+        for c in "wwwve".chars() {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        let selected = |app: &App| app.text_select.as_ref().unwrap().selected();
+        assert_eq!(selected(&app).as_deref(), Some("old"));
+        press(&mut app, KeyCode::Char('w'), none);
+        press(&mut app, KeyCode::Char('e'), none);
+        assert_eq!(selected(&app).as_deref(), Some("old station"));
+        let rows = screen(&mut app);
+        assert!(rows[19].contains("VISUAL"), "{:?}", rows[19]);
+
+        // Esc drops the selection first, then closes.
+        press(&mut app, KeyCode::Esc, none);
+        assert_eq!(selected(&app), None);
+        press(&mut app, KeyCode::Char('y'), none);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Nothing selected: v starts a selection")
+        );
+        assert!(app.toast.is_none(), "nothing copied");
+        press(&mut app, KeyCode::Esc, none);
+        assert!(app.text_select.is_none());
+        assert_eq!(app.focus, Focus::Messages, "back where it was");
+    }
+
+    #[test]
+    fn nothing_is_pasted_behind_the_text_popup() {
+        let mut app = test_app("select-paste");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        with_text(&mut app, "hello");
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        let file = std::env::temp_dir().join("tuimeta-test-select-paste.txt");
+        std::fs::write(&file, b"notes").unwrap();
+        app.on_terminal_event(Event::Paste(file.to_string_lossy().into_owned()));
+        assert_eq!(
+            app.status.take().as_deref(),
+            Some("Close the popup to paste")
+        );
+        app.on_pasted(Pasted {
+            chat_id,
+            content: Ok(Paste::Files(vec![file.clone()])),
+        });
+        assert!(app.status.take().is_some());
+        assert!(app.open.as_ref().unwrap().attachments.is_empty());
+        assert!(app.focus == Focus::Messages && app.composer.is_empty());
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn the_text_popup_stays_about_a_message_that_gets_sent() {
+        let mut app = test_app("select-sent");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let yours = |id: i64, state: &str| {
+            Box::new(message(serde_json::json!({"id": id, "chat_id": chat_id,
+                "sender_id": 1, "outgoing": true, "date": unix_now(), "text": "hi",
+                "state": state})))
+        };
+        let (old_id, id) = (1 << 61, (1 << 61) + 5);
+        app.on_meta(MetaEvent::Message(yours(old_id, "pending")));
+        // Following the newest, it's kept on it while up, and follows again
+        // once closed if it's still the newest.
+        app.open.as_mut().unwrap().selected = None;
+        let ctrl = KeyModifiers::CONTROL;
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        // Ctrl-c is Esc here, not quitting.
+        press(&mut app, KeyCode::Char('c'), ctrl);
+        assert!(app.text_select.as_ref().is_some_and(|s| !s.selecting()));
+        press(&mut app, KeyCode::Char('c'), ctrl);
+        assert!(app.text_select.is_none());
+        assert!(!app.exit && app.quit_deadline.is_none());
+        assert_eq!(app.open.as_ref().unwrap().selected, None);
+        // Closed by an edit too.
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        let mut edited = yours(old_id, "pending");
+        edited.text = "hello".into();
+        app.on_meta(MetaEvent::Message(edited));
+        assert!(app.text_select.is_none());
+        assert_eq!(app.open.as_ref().unwrap().selected, None);
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        app.on_meta(MetaEvent::Message(yours(old_id + 512, "pending")));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(old_id));
+        app.on_meta(MetaEvent::MessagesDeleted {
+            chat_id,
+            message_ids: vec![old_id + 512],
+        });
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(old_id));
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        app.on_meta(MetaEvent::MessageSent {
+            chat_id,
+            old_id,
+            message: yours(id, "sent"),
+        });
+        assert_eq!(app.text_select.as_ref().unwrap().message_id, id);
+        app.on_meta(MetaEvent::MessagesDeleted {
+            chat_id,
+            message_ids: vec![id],
+        });
+        assert!(app.text_select.is_none());
+    }
+
+    #[test]
+    fn v_on_a_message_without_text_says_so() {
+        let mut app = test_app("select-none");
+        app.focus = Focus::Messages;
+        with_text(&mut app, "");
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(app.text_select.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("No text to select in this message")
+        );
+    }
+
+    #[test]
+    fn nothing_is_read_under_the_text_popup_and_it_closes_once_the_text_changes_or_goes() {
+        let mut app = test_app("select-gone");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let id = with_text(&mut app, "hello");
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(app.text_select.is_some());
+        assert!(app.popup_over_chat(), "it's over the messages");
+
+        let edited = |text: &str| {
+            MetaEvent::Message(Box::new(message(serde_json::json!({
+                "id": id, "chat_id": chat_id, "sender_id": 2,
+                "date": unix_now(), "text": text,
+            }))))
+        };
+        app.on_meta(edited("hello"));
+        assert!(app.text_select.is_some(), "the text didn't change");
+        app.on_meta(edited("goodbye"));
+        assert!(app.text_select.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("The message was edited: v selects again")
+        );
+
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(app.text_select.is_some());
+        app.on_meta(MetaEvent::MessagesDeleted {
+            chat_id,
+            message_ids: vec![id],
+        });
+        assert!(app.text_select.is_none());
+    }
+
+    #[test]
+    fn enter_and_y_on_any_photo_of_an_album_offer_the_links_of_its_caption() {
+        let mut app = test_app("album-links");
+        app.focus = Focus::Messages;
+        let open = app.open.as_ref().unwrap();
+        let ids: Vec<i64> = open.messages.keys().copied().collect();
+        let (first, second) = (ids[0], ids[1]);
+        make_photo(&mut app, first, 50);
+        make_photo(&mut app, second, 60);
+        let open = app.open.as_mut().unwrap();
+        for id in [first, second] {
+            let msg = open.messages.get_mut(&id).unwrap();
+            msg.album = 7;
+            msg.state = SendState::Sent;
+            msg.source_text.clear();
+            msg.links.clear();
+        }
+        // The caption, and its links, are on the last part.
+        let captioned = open.messages.get_mut(&second).unwrap();
+        captioned.source_text = "see https://x.dev".into();
+        captioned.links = vec![Link::from("https://x.dev")];
+        open.selected = Some(first);
+
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let menu = app.menu.take().expect("the photo and the caption's link");
+        assert!(
+            matches!(&menu.targets[..], [Target::Photo { message_id, .. }, Target::Link(l)]
+                if *message_id == first && l.url == "https://x.dev"),
+            "the photo under the cursor, and the link"
+        );
+        assert!(app.photo_view.is_none(), "nothing opens instead");
+
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let menu = app
+            .menu
+            .take()
+            .expect("the caption, its link and the photo");
+        assert!(
+            matches!(&menu.targets[..], [Target::Text(t, _), Target::Link(_), Target::File(f)]
+                if t == "see https://x.dev" && f.id == 51),
+            "the caption's text and link, then the photo under the cursor (51), not the captioned one (61)"
+        );
+
+        // The caption's part came in or changed as Enter went down.
+        app.just_changed(second);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.menu.is_none());
+        let status = app.status.take().unwrap_or_default();
+        assert!(status.contains("press Enter again"), "{status}");
+
+        // Either part gone, so is the menu about both.
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.menu.is_some());
+        app.on_meta(MetaEvent::MessagesDeleted {
+            chat_id,
+            message_ids: vec![second],
+        });
+        assert!(app.menu.is_none());
     }
 
     #[test]
@@ -10094,6 +11119,15 @@ mod tests {
         press(&mut app, KeyCode::Char('r'), none);
         assert_eq!(sent_with(&app, "load_post").len(), 2);
         assert!(sent_with(&app, "load_feed").is_empty());
+        // Closed with Q, Ctrl-o goes back to the chat, not on to the feed.
+        press(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        assert!(app.feed.is_none());
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(app.open.as_ref().map(|o| o.chat_id), Some(chat_id));
+        assert!(sent_with(&app, "load_feed").is_empty());
+        settled_message(&mut app, "https://www.instagram.com/reel/DAbc_12-x/");
+        press(&mut app, KeyCode::Enter, none);
+        assert!(app.feed.as_ref().is_some_and(|f| f.linked.is_some()));
         // Esc: the feed itself, its first page.
         press(&mut app, KeyCode::Esc, none);
         let feed = app.feed.as_ref().unwrap();

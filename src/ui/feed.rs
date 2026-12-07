@@ -11,7 +11,7 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui_image::FontSize;
-use ratatui_image::sliced::{SignedPosition, SlicedImage};
+use ratatui_image::sliced::SignedPosition;
 use tokio::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
@@ -637,9 +637,8 @@ pub(super) fn draw_still(
     if covered && images.paints_over() {
         return;
     }
-    if let Some(image) = images.get(still, cols, rows, covered) {
-        let position = SignedPosition::from((at.0 as i16, at.1));
-        frame.render_widget(SlicedImage::new(image, position), area);
+    let position = SignedPosition::from((at.0 as i16, at.1));
+    if images.draw(frame, area, position, |i| i.get(still, cols, rows)) {
         return;
     }
     let middle = at.1 + (rows / 2) as i16;

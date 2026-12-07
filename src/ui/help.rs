@@ -68,6 +68,11 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Show the photo, or open the file or link (an Instagram or Threads post's here)",
             ),
             ("y", "Copy the text, a link, or the photo or file"),
+            ("v", "Show the text to select part of it and copy that"),
+            (
+                "O",
+                "Show the photo or file in the file manager, downloading it first",
+            ),
             ("r", "Reply"),
             ("e", "Edit your message, while the network allows"),
             (
@@ -77,6 +82,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("X", "Take your reaction back"),
             ("d", "Unsend your message, for everyone"),
             ("gd", "Go to the message a reply answers"),
+            ("Q", "Close the chat or feed, leaving only the chat list"),
             (
                 "Tab",
                 "Forward again, as Ctrl-i (most terminals send Ctrl-i as Tab)",
@@ -188,6 +194,22 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Turn files just pasted back into their path as text",
             ),
             ("Esc / Ctrl-c", "Back to Normal mode"),
+        ],
+    ),
+    (
+        "Selecting text (v)",
+        &[
+            ("h / j / k / l", "Move a character, or a row on screen"),
+            ("w / b / e", "Next word / word before / end of the word"),
+            ("0 / $", "Start / end of the line"),
+            ("g / G", "Start / end of the text"),
+            ("Ctrl-d / Ctrl-u", "Half a page down / up"),
+            (
+                "v",
+                "Start selecting where the cursor is, or stop; it takes in both ends, as in vim",
+            ),
+            ("y", "Copy what's selected and close"),
+            ("Esc / Ctrl-c", "Stop selecting, then close"),
         ],
     ),
     (

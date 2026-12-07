@@ -26,20 +26,12 @@ pub fn init() -> Terminal {
 fn try_init() -> io::Result<Terminal> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        ratatui::restore();
+        let _ = ratatui::try_restore();
         hook(info);
     }));
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen)?;
     ratatui::Terminal::new(Crossterm(CrosstermBackend::new(stdout())))
-}
-
-/// Writes `code` to the terminal as it is: one that changes nothing on
-/// screen, such as kitty's for deleting images, ahead of the next frame.
-pub fn send(terminal: &mut Terminal, code: &str) -> io::Result<()> {
-    let out = &mut terminal.backend_mut().0;
-    out.write_all(code.as_bytes())?;
-    Write::flush(out)
 }
 
 /// Draws a frame, with `whole` one the terminal shows all at once when it's
@@ -84,8 +76,12 @@ impl<W: Write> Backend for Crossterm<W> {
         self.0.hide_cursor()
     }
 
+    /// Never fails: ratatui's terminal shows the cursor as it's dropped and
+    /// prints why it couldn't, which, once the terminal is gone, panics. A
+    /// frame drawn then fails anyway.
     fn show_cursor(&mut self) -> io::Result<()> {
-        self.0.show_cursor()
+        let _ = self.0.show_cursor();
+        Ok(())
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
@@ -237,6 +233,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_terminal_thats_gone_fails_no_showing_of_the_cursor() {
+        struct Gone;
+        impl Write for Gone {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let mut terminal = Crossterm(CrosstermBackend::new(Gone));
+        assert!(terminal.hide_cursor().is_err());
+        // ratatui prints why as its terminal is dropped, which panics.
+        assert!(terminal.show_cursor().is_ok());
     }
 
     /// Draws the changes from `before` to `after` on a terminal showing

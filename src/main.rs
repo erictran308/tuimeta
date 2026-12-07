@@ -21,6 +21,7 @@ mod pin;
 mod player;
 mod reactions;
 mod search;
+mod select;
 mod service;
 mod settings;
 mod sound;
@@ -82,7 +83,10 @@ async fn main() -> Result<()> {
     // the app: the terminal is put back, then
     // the message is printed without control characters, since it can quote
     // text from a message. Carrying on after a background thread died would
-    // leave the screen restored under a running app.
+    // leave the screen restored under a running app. Everything here may fail
+    // with the terminal already gone; it's ignored, since a panic inside the
+    // hook would abort (ratatui's `restore()` prints its failure, and that
+    // print panics on a closed stderr).
     std::panic::set_hook(Box::new(|info| {
         if images::panic_is_contained() {
             return;
@@ -97,11 +101,15 @@ async fn main() -> Result<()> {
             DisableFocusChange
         );
         notify::send(notify::RESTORE_TITLE);
-        ratatui::restore();
+        let _ = ratatui::try_restore();
         tmux::restore();
         // The helper sees its stdin close as the process ends, and stops
         // without telling anyone anything.
-        eprintln!("tuimeta crashed: {}", text::clean(&info.to_string()));
+        let _ = writeln!(
+            std::io::stderr(),
+            "tuimeta crashed: {}",
+            text::clean(&info.to_string())
+        );
         std::process::exit(101);
     }));
     // Ask the terminal which image protocol it speaks (Kitty on Ghostty) and its
@@ -146,7 +154,10 @@ async fn main() -> Result<()> {
     }
     let _ = execute!(stdout(), DisableBracketedPaste, DisableFocusChange);
     notify::send(notify::RESTORE_TITLE);
-    ratatui::restore();
+    // The terminal may be gone already (its window closed with tuimeta in
+    // it): restoring then fails, and ratatui's `restore()` would panic
+    // printing that.
+    let _ = ratatui::try_restore();
     tmux::restore();
     result
 }

@@ -8,33 +8,37 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use anyhow::Result;
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
-use ratatui::layout::Size;
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect, Size};
+use ratatui::widgets::Widget;
 use ratatui_image::picker::cap_parser::Parser;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use ratatui_image::protocol::kitty::Kitty;
-use ratatui_image::sliced::SlicedProtocol;
+use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 use ratatui_image::{FontSize, Resize};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chats::ChatPhoto;
 use crate::messages::Preview;
 use crate::meta::Meta;
-use crate::term::{self, Terminal};
 
 /// Scale both ways (`Fit` never enlarges, which would leave the tiny thumbnail
 /// tiny). Triangle filtering keeps the enlarged thumbnail soft, not blocky.
 const RESIZE: Resize = Resize::Scale(Some(FilterType::Triangle));
 
-/// Chat photos kept encoded; the ones drawn longest ago go first. Enough for
-/// several screens of the list.
-const MAX_AVATARS: usize = 300;
+/// Chat photos kept encoded; the ones drawn longest ago go first. Room for a
+/// long chat list (each a few kilobytes): past it, scrolling back to one
+/// pushed out shows a colored square until it's made again.
+const MAX_AVATARS: usize = 512;
 
 /// One encoded image: a photo (or its thumbnail) at one size in cells.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -227,6 +231,47 @@ fn kitty_id_base() -> u32 {
     RandomState::new().hash_one(std::process::id()) as u32
 }
 
+/// What kitty's protocol draws in every cell of an image, after the code
+/// that sends the image in the first cell of its first drawing.
+const PLACEHOLDER: char = '\u{10EEEE}';
+
+/// The code that sends a kitty image, taken out of `cell`, the first an
+/// image was drawn in, if it holds one: its placeholder stays.
+fn transmit_in(cell: &mut ratatui::buffer::Cell) -> Option<String> {
+    let symbol = cell.symbol();
+    if !symbol.starts_with('\x1b') {
+        return None;
+    }
+    let at = symbol.rfind(PLACEHOLDER)?;
+    let (code, placeholder) = (symbol[..at].to_string(), symbol[at..].to_string());
+    cell.set_symbol(&placeholder);
+    Some(code)
+}
+
+/// What a cell of a kitty image has after its placeholder to say which row
+/// or column of the image it shows, by its number. ratatui-image keeps its
+/// list of them to itself, so it's read off an image a column wide, drawn
+/// off-screen: each of its rows starts with its own.
+fn marks() -> &'static [char] {
+    static MARKS: OnceLock<Vec<char>> = OnceLock::new();
+    MARKS.get_or_init(|| {
+        // As many as kitty has.
+        let area = Rect::new(0, 0, 1, 297);
+        let blank = DynamicImage::new_rgba8(1, 1);
+        let Ok(image) = Kitty::new(blank, area.as_size(), 1, false, false) else {
+            return Vec::new();
+        };
+        let mut buf = Buffer::empty(area);
+        let image = SlicedProtocol::Kitty(image);
+        SlicedImage::new(&image, SignedPosition::from((0, 0))).render(area, &mut buf);
+        let mark = |cell: &ratatui::buffer::Cell| {
+            let (_, marks) = cell.symbol().split_once(PLACEHOLDER)?;
+            marks.chars().next()
+        };
+        buf.content.iter().map_while(mark).collect()
+    })
+}
+
 /// The code that has the terminal delete image number `id` of kitty's
 /// protocol. `I` deletes the image itself, not only where it's placed;
 /// `q=2` asks for no answer, which would come in as keys.
@@ -259,6 +304,23 @@ pub fn contained<T>(decode: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// An image still building after this long counts as failed.
 const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A failed download is tried again after this long, while the picture is
+/// on screen: downloads fail for a while (the network gone, the computer
+/// asleep), and nothing asks again on its own, so a chat photo that failed
+/// once stayed a colored square for the whole run.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Each time it fails again, the wait doubles, up to this: a picture that's
+/// gone for good (an expired link) fails every time.
+const MAX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// How long a download that failed `tries` times in a row waits for the
+/// next.
+fn retry_wait(tries: u32) -> std::time::Duration {
+    let doubled = 1 << tries.saturating_sub(1).min(16);
+    (RETRY_AFTER * doubled).min(MAX_RETRY_WAIT)
+}
 
 /// Like `image::load_from_memory`, within [`limits`].
 fn decode_bytes(data: &[u8]) -> image::ImageResult<image::DynamicImage> {
@@ -314,7 +376,28 @@ enum FileState {
     Ahead,
     Downloading,
     Ready(String),
-    Failed,
+    /// Its download failed, this many times in a row. While it's on screen
+    /// it's tried again from `again` on; with none, that try is under way.
+    Failed {
+        tries: u32,
+        again: Option<std::time::Instant>,
+    },
+    /// It's here, and it can't be decoded: downloaded again, it wouldn't be
+    /// either.
+    Broken,
+}
+
+/// The cells a kitty image was drawn in, for [`Images::mend`].
+struct Drawn {
+    cells: Rect,
+    /// The image's row in the first of them: the ones above are scrolled
+    /// away.
+    first_row: u16,
+    /// What tells its cells from another image's: its number, all but the
+    /// top byte, as a color.
+    color: ratatui::style::Color,
+    /// The mark for that byte.
+    top_byte: char,
 }
 
 /// An encoded chat photo.
@@ -322,10 +405,6 @@ struct Avatar {
     image: SlicedProtocol,
     /// When it was last drawn, in calls to [`Images::avatar`].
     used: u64,
-    /// It has been drawn. Kitty's protocol sends an image to the terminal
-    /// the first time it's drawn, and only then, so that time must not be
-    /// under a popup that hides it.
-    shown: bool,
     /// Held only to delete it from the terminal once it's dropped.
     _kitty: Option<KittyImage>,
 }
@@ -335,8 +414,6 @@ struct Encoded {
     image: SlicedProtocol,
     /// The frame it was last drawn in.
     used: u64,
-    /// It has been drawn, not under a popup: see [`Avatar::shown`].
-    shown: bool,
     /// Deletes it from the terminal once it's dropped.
     kitty: Option<KittyImage>,
 }
@@ -410,6 +487,9 @@ pub struct Images {
     /// Keys that failed to decode; never retried.
     failed: HashSet<Key>,
     files: HashMap<i32, FileState>,
+    /// When the first of the pictures on screen that failed to download is
+    /// to be tried again.
+    retry_at: Option<std::time::Instant>,
     /// Photos the last frame showed, with their size.
     wanted: Vec<(Preview, u16, u16)>,
     /// Chat photos the last frame showed, with their size.
@@ -430,6 +510,11 @@ pub struct Images {
     dropped: Dropped,
     /// See [`KITTY_BUDGET`]; smaller in tests.
     kitty_budget: usize,
+    /// The codes sending the kitty images this frame is the first to draw:
+    /// see [`Images::draw`].
+    transmits: Vec<String>,
+    /// The kitty images drawn in this frame so far.
+    drawn: Vec<Drawn>,
 }
 
 impl Images {
@@ -448,6 +533,7 @@ impl Images {
             running: Arc::new(AtomicUsize::new(0)),
             failed: HashSet::new(),
             files: HashMap::new(),
+            retry_at: None,
             wanted: Vec::new(),
             wanted_avatars: Vec::new(),
             ahead: Vec::new(),
@@ -456,6 +542,8 @@ impl Images {
             kitty_id: kitty_id_base(),
             dropped: Dropped::default(),
             kitty_budget: KITTY_BUDGET,
+            transmits: Vec::new(),
+            drawn: Vec::new(),
         }
     }
 
@@ -520,15 +608,8 @@ impl Images {
     }
 
     /// The best image ready to draw: the photo, else its blurry thumbnail.
-    /// While `covered` (a popup may be over it), only one drawn before: see
-    /// [`Avatar::shown`].
-    pub fn get(
-        &mut self,
-        photo: &Preview,
-        cols: u16,
-        rows: u16,
-        covered: bool,
-    ) -> Option<&SlicedProtocol> {
+    /// Drawn through [`draw`](Self::draw).
+    pub fn get(&mut self, photo: &Preview, cols: u16, rows: u16) -> Option<&SlicedProtocol> {
         let key = |thumbnail| Key {
             file_id: photo.file_id,
             cols,
@@ -538,32 +619,20 @@ impl Images {
         };
         let key = [key(false), key(true)]
             .into_iter()
-            .find(|k| self.ready.get(k).is_some_and(|e| e.shown || !covered))?;
+            .find(|k| self.ready.contains_key(k))?;
         self.drawn(key)
     }
 
     /// Like [`get`](Self::get), but only the photo itself, not its blurry
     /// thumbnail.
-    pub fn sharp(
-        &mut self,
-        photo: &Preview,
-        cols: u16,
-        rows: u16,
-        covered: bool,
-    ) -> Option<&SlicedProtocol> {
-        if !self.has_sharp(photo, cols, rows, covered) {
-            return None;
-        }
+    pub fn sharp(&mut self, photo: &Preview, cols: u16, rows: u16) -> Option<&SlicedProtocol> {
         self.drawn(sharp_key(photo, cols, rows))
     }
 
     /// [`sharp`](Self::sharp) would give the photo. Asking doesn't count it
-    /// drawn: with kitty's protocol a photo counted drawn but never sent
-    /// would come up blank under a popup.
-    pub fn has_sharp(&self, photo: &Preview, cols: u16, rows: u16, covered: bool) -> bool {
-        self.ready
-            .get(&sharp_key(photo, cols, rows))
-            .is_some_and(|e| e.shown || !covered)
+    /// drawn.
+    pub fn has_sharp(&self, photo: &Preview, cols: u16, rows: u16) -> bool {
+        self.ready.contains_key(&sharp_key(photo, cols, rows))
     }
 
     /// The photo `key`, drawn in this frame.
@@ -571,7 +640,6 @@ impl Images {
         let frame = self.frame;
         let encoded = self.ready.get_mut(&key)?;
         encoded.used = frame;
-        encoded.shown = true;
         Some(&encoded.image)
     }
 
@@ -582,7 +650,10 @@ impl Images {
 
     /// True when the photo can't be shown: its download or decode failed.
     pub fn is_broken(&self, photo: &Preview) -> bool {
-        matches!(self.files.get(&photo.file_id), Some(FileState::Failed))
+        matches!(
+            self.files.get(&photo.file_id),
+            Some(FileState::Failed { .. } | FileState::Broken)
+        )
     }
 
     /// Called while drawing, for each photo on screen.
@@ -604,9 +675,9 @@ impl Images {
         self.ahead.push((photo.clone(), Some((cols, rows))));
     }
 
-    /// The best chat photo ready to draw, as for [`get`](Self::get). While
-    /// `covered` (a popup may be over it), only one that has been drawn before
-    /// is returned; see [`Avatar::shown`].
+    /// The best chat photo ready to draw, as for [`get`](Self::get). None
+    /// while `covered` (a popup may be over it) with sixel or iTerm2's
+    /// protocol: see [`paints_over`](Self::paints_over).
     pub fn avatar(
         &mut self,
         photo: &ChatPhoto,
@@ -627,11 +698,10 @@ impl Images {
         }
         let key = [key(false), key(true)]
             .into_iter()
-            .find(|k| self.avatars.get(k).is_some_and(|a| a.shown || !covered))?;
+            .find(|k| self.avatars.contains_key(k))?;
         self.avatar_clock += 1;
         let avatar = self.avatars.get_mut(&key)?;
         avatar.used = self.avatar_clock;
-        avatar.shown = true;
         Some(&avatar.image)
     }
 
@@ -643,6 +713,7 @@ impl Images {
     /// Starts downloads and encodes for what the last frame wanted.
     pub fn fetch(&mut self, meta: &Meta) {
         self.frame += 1;
+        self.retry_at = None;
         self.fetch_avatars(meta);
         let mut in_use = HashSet::new();
         for (photo, cols, rows) in std::mem::take(&mut self.wanted) {
@@ -668,7 +739,8 @@ impl Images {
                     let path = path.clone();
                     self.build_file(full, &photo, path);
                 }
-                Some(FileState::Downloading | FileState::Failed) => {}
+                Some(FileState::Downloading | FileState::Broken) => {}
+                Some(FileState::Failed { .. }) => self.retry(photo.file_id, meta),
                 // One asked for ahead is on screen now: it goes before the
                 // others.
                 Some(FileState::Ahead) | None => {
@@ -738,6 +810,29 @@ impl Images {
         self.build(key, move || Ok(open_within(&path, limits)?));
     }
 
+    /// When to draw and [`fetch`](Self::fetch) again, for a picture on
+    /// screen that failed to download to be tried again then.
+    pub fn retry_at(&self) -> Option<std::time::Instant> {
+        self.retry_at
+    }
+
+    /// The picture `file_id` is on screen and failed to download: tries
+    /// again if it's time to. Quietly: a status line each time about the
+    /// same picture would say nothing new.
+    fn retry(&mut self, file_id: i32, meta: &Meta) {
+        let Some(FileState::Failed { again, .. }) = self.files.get_mut(&file_id) else {
+            return;
+        };
+        match *again {
+            Some(at) if at <= std::time::Instant::now() => {
+                *again = None;
+                meta.download_quiet(file_id);
+            }
+            Some(at) => self.retry_at = Some(self.retry_at.map_or(at, |first| first.min(at))),
+            None => {}
+        }
+    }
+
     fn fetch_avatars(&mut self, meta: &Meta) {
         let font = self.picker.font_size();
         for (photo, cols, rows) in std::mem::take(&mut self.wanted_avatars) {
@@ -755,6 +850,7 @@ impl Images {
                 u32::from(cols) * u32::from(font.width),
                 u32::from(rows) * u32::from(font.height),
             );
+            self.retry(photo.file_id, meta);
             let file = self
                 .files
                 .entry(photo.file_id)
@@ -784,7 +880,26 @@ impl Images {
     }
 
     pub fn on_downloaded(&mut self, file_id: i32, path: Option<String>) {
-        let state = path.map_or(FileState::Failed, FileState::Ready);
+        let tries = match (self.files.get(&file_id), &path) {
+            (Some(FileState::Broken), None) => return,
+            // Downloaded again, for another app: it may have been the file
+            // that was missing, so it's tried once more.
+            (Some(FileState::Broken), Some(_)) => {
+                self.failed.retain(|k| k.file_id != file_id || k.thumbnail);
+                0
+            }
+            // This try's failure was told already.
+            (Some(FileState::Failed { again: Some(_), .. }), None) => return,
+            (Some(FileState::Failed { tries, .. }), _) => tries + 1,
+            _ => 1,
+        };
+        let state = match path {
+            Some(path) => FileState::Ready(path),
+            None => FileState::Failed {
+                tries,
+                again: Some(std::time::Instant::now() + retry_wait(tries)),
+            },
+        };
         self.files.insert(file_id, state);
     }
 
@@ -813,7 +928,7 @@ impl Images {
             Err(_) => {
                 self.failed.insert(event.key);
                 if !event.key.thumbnail {
-                    self.files.insert(event.key.file_id, FileState::Failed);
+                    self.files.insert(event.key.file_id, FileState::Broken);
                 }
             }
         }
@@ -860,7 +975,6 @@ impl Images {
         let encoded = Encoded {
             image,
             used: self.frame,
-            shown: false,
             kitty,
         };
         self.ready.insert(key, encoded);
@@ -898,7 +1012,6 @@ impl Images {
         let avatar = Avatar {
             image,
             used: self.avatar_clock,
-            shown: false,
             _kitty: kitty,
         };
         self.avatars.insert(key, avatar);
@@ -917,15 +1030,127 @@ impl Images {
     pub fn drop_all(&mut self) {
         self.ready.clear();
         self.avatars.clear();
+        // Nor are any of them sent.
+        self.transmits.clear();
     }
 
     /// Has a terminal speaking kitty's protocol delete the images dropped
     /// since it was last told, freeing what they took there; see
     /// [`KITTY_BUDGET`]. Called before each frame, ahead of any image it
     /// sends.
-    pub fn send_deletions(&mut self, terminal: &mut Terminal) {
+    pub fn send_deletions(&mut self, out: &mut impl Write) {
         if let Some(code) = self.deletions() {
-            let _ = term::send(terminal, &code);
+            let _ = out.write_all(code.as_bytes()).and_then(|()| out.flush());
+        }
+    }
+
+    /// Draws the image `pick` gives (from [`get`](Self::get),
+    /// [`sharp`](Self::sharp) or [`avatar`](Self::avatar)) at `at` in `area`,
+    /// if it's ready; false if not. Every image is drawn through here: with
+    /// kitty's protocol, its first drawing carries the image itself in the
+    /// first cell it covers, where anything drawn over that cell later in
+    /// the frame (a popup, the date at the top, a toast) would lose it for
+    /// good, and with it the picture. So it's first drawn off-screen, for
+    /// [`send_pictures`](Self::send_pictures) to send the image by itself,
+    /// and the frame has only placeholders.
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        at: SignedPosition,
+        pick: impl for<'a> FnOnce(&'a mut Images) -> Option<&'a SlicedProtocol>,
+    ) -> bool {
+        let Some(image) = pick(self) else {
+            return false;
+        };
+        let size = image.size();
+        let mut corner = Buffer::empty(Rect::new(0, 0, 1, 1));
+        if matches!(image, SlicedProtocol::Kitty(_)) {
+            SlicedImage::new(image, SignedPosition::from((0, 0))).render(corner.area, &mut corner);
+        }
+        frame.render_widget(SlicedImage::new(image, at), area);
+        self.transmits.extend(transmit_in(&mut corner[(0, 0)]));
+        if self.picker.protocol_type() == ProtocolType::Kitty {
+            self.drawn_at(frame.buffer_mut(), area, at, size);
+        }
+        true
+    }
+
+    /// A kitty image of `size` was just drawn at `at` in `area`: see
+    /// [`draw`](Self::draw) and [`mend`](Self::mend).
+    fn drawn_at(&mut self, buf: &mut Buffer, area: Rect, at: SignedPosition, size: Size) {
+        // The cells `SlicedImage` draws it in.
+        let (x, y) = (at.x.max(0) as u16, at.y.max(0) as u16);
+        let first_row = at.y.min(0).unsigned_abs();
+        let cells = Rect {
+            x: area.x.saturating_add(x),
+            y: area.y.saturating_add(y),
+            width: size.width.min(area.width.saturating_sub(x)),
+            height: size
+                .height
+                .saturating_sub(first_row)
+                .min(area.height.saturating_sub(y)),
+        }
+        .intersection(buf.area);
+        if cells.is_empty() {
+            return;
+        }
+        // Its first cell has the marks: the row's, the column's and the
+        // number's top byte's.
+        let cell = &buf[cells.as_position()];
+        let Some(top_byte) = cell.symbol().chars().nth(3) else {
+            return;
+        };
+        self.drawn.push(Drawn {
+            cells,
+            first_row,
+            color: cell.fg,
+            top_byte,
+        });
+    }
+
+    /// Called at the end of a frame, once all that goes over the pictures is
+    /// drawn. A kitty image's cells say which part of it they show only at
+    /// the start of each row, the rest going by the cell on their left: past
+    /// a popup or a toast over that start, they'd show nothing, or the wrong
+    /// part. So the first one past it says it too.
+    pub fn mend(&mut self, buf: &mut Buffer) {
+        let drawn = std::mem::take(&mut self.drawn);
+        for (i, image) in drawn.iter().enumerate() {
+            // Where it was drawn again over itself, as the viewer's copy is
+            // over the chat's: those cells are that one's.
+            let again = drawn[i + 1..].iter().filter(|d| d.color == image.color);
+            let again: Vec<Rect> = again.map(|d| d.cells).collect();
+            let shows = |buf: &Buffer, at: Position| {
+                buf[at].fg == image.color
+                    && buf[at].symbol().starts_with(PLACEHOLDER)
+                    && !again.iter().any(|cells| cells.contains(at))
+            };
+            let Rect { x, y, .. } = image.cells;
+            for at @ Position { x: col, y: row } in image.cells.positions() {
+                if col == x || !shows(buf, at) || shows(buf, Position::new(col - 1, row)) {
+                    continue;
+                }
+                let mark = |n: u16| marks().get(usize::from(n));
+                if let (Some(row_mark), Some(col_mark)) =
+                    (mark(image.first_row + row - y), mark(col - x))
+                {
+                    let symbol = [PLACEHOLDER, *row_mark, *col_mark, image.top_byte];
+                    buf[(col, row)].set_symbol(&String::from_iter(symbol));
+                }
+            }
+        }
+    }
+
+    /// Sends the images this frame is the first to draw (see
+    /// [`draw`](Self::draw)) to the terminal, `out`. Called at the end of
+    /// drawing it, before ratatui writes it there: kitty draws a placeholder
+    /// naming an image it doesn't have yet blank, and doesn't draw it again
+    /// when the image comes after it.
+    pub fn send_pictures(&mut self, out: &mut impl Write) {
+        for code in self.transmits.drain(..) {
+            // The frame fails too then, and says so.
+            let _ = out.write_all(code.as_bytes());
         }
     }
 
@@ -1155,46 +1380,127 @@ mod tests {
             (start.width * 2, start.height * 2)
         );
         assert!(!images.draws_photos(), "the protocol stays");
-        assert!(images.get(&preview(1), 4, 2, false).is_none(), "made again");
+        assert!(images.get(&preview(1), 4, 2).is_none(), "made again");
         go.send(()).unwrap();
         images.on_built(rx.recv().await.unwrap());
-        assert!(images.get(&preview(7), 4, 2, false).is_none(), "dropped");
+        assert!(images.get(&preview(7), 4, 2).is_none(), "dropped");
         assert!(!images.is_broken(&preview(7)));
         assert!(!images.measured(measure(20, 40)), "only once");
         images.build(key(7), || Ok(DynamicImage::new_rgba8(8, 8)));
         images.on_built(rx.recv().await.unwrap());
-        assert!(
-            images.get(&preview(7), 4, 2, false).is_some(),
-            "the new size"
-        );
+        assert!(images.get(&preview(7), 4, 2).is_some(), "the new size");
     }
 
     #[test]
-    fn a_photo_never_drawn_waits_while_a_popup_may_hide_it() {
-        let tx = tokio::sync::mpsc::unbounded_channel().0;
-        let mut images = Images::new(Picker::halfblocks(), tx);
-        images.insert_ready(key(1), DynamicImage::new_rgba8(8, 8));
-        // Kitty's terminal gets an image only with its first drawing: one
-        // a popup covers would never come.
-        assert!(images.get(&preview(1), 4, 2, true).is_none());
-        assert!(images.sharp(&preview(1), 4, 2, true).is_none());
-        assert!(images.get(&preview(1), 4, 2, false).is_some());
-        // Once drawn, it stays under one, as before.
-        assert!(images.get(&preview(1), 4, 2, true).is_some());
-        assert!(images.sharp(&preview(1), 4, 2, true).is_some());
-        // Its thumbnail drawn before stands in while it waits.
-        let thumbnail = Key {
-            thumbnail: true,
-            ..key(2)
+    fn a_kitty_images_data_goes_apart_from_the_frame_so_what_covers_it_cant_lose_it() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::Paragraph;
+
+        let mut images = kitty();
+        images.insert_ready(key(7), photo());
+        let mut terminal = Terminal::new(TestBackend::new(10, 4)).unwrap();
+        let (area, at) = (Rect::new(1, 1, 4, 2), SignedPosition::from((0, 0)));
+        let mut draw = |images: &mut Images| {
+            terminal
+                .draw(|frame| {
+                    assert!(images.draw(frame, area, at, |i| i.get(&preview(7), 4, 2)));
+                    // A popup over its first cell.
+                    frame.render_widget(Paragraph::new("popup"), Rect::new(0, 1, 6, 1));
+                })
+                .unwrap()
+                .buffer
+                .clone()
         };
-        images.insert_ready(thumbnail, DynamicImage::new_rgba8(8, 8));
-        assert!(images.get(&preview(2), 4, 2, false).is_some());
-        images.insert_ready(key(2), DynamicImage::new_rgba8(8, 8));
+        let buf = draw(&mut images);
+        assert_eq!(images.transmits.len(), 1);
+        assert!(images.transmits[0].contains("i=1,a=T"), "sent as 1");
         assert!(
-            images.get(&preview(2), 4, 2, true).is_some(),
-            "the thumbnail"
+            buf.content().iter().all(|c| !c.symbol().contains('\x1b')),
+            "nothing of it in the frame"
         );
-        assert!(images.sharp(&preview(2), 4, 2, true).is_none());
+        draw(&mut images);
+        assert_eq!(images.transmits.len(), 1, "sent once");
+    }
+
+    #[test]
+    fn an_images_code_is_found_where_it_starts_drawing_though_its_corner_is_off_the_screen() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut images = kitty();
+        images.insert_ready(key(7), photo());
+        let mut terminal = Terminal::new(TestBackend::new(10, 4)).unwrap();
+        // Partly past the bottom right, a row scrolled away above.
+        let (area, at) = (Rect::new(7, 1, 4, 4), SignedPosition::from((0, -1)));
+        terminal
+            .draw(|frame| {
+                assert!(images.draw(frame, area, at, |i| i.get(&preview(7), 4, 2)));
+            })
+            .unwrap();
+        assert_eq!(images.transmits.len(), 1);
+    }
+
+    #[test]
+    fn a_kitty_image_is_sent_before_the_frame_drawing_its_placeholders() {
+        let mut images = kitty();
+        // Made ahead, and not drawn: never sent.
+        images.insert_ready(key(8), photo());
+        images.insert_ready(key(7), photo());
+
+        /// What the terminal gets, in order.
+        #[derive(Clone, Default)]
+        struct Out(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+        impl Write for Out {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Out::default();
+        let area = Rect::new(0, 0, 4, 2);
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(out.clone()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+        // Scrolled out of view all but the first time.
+        for at in [0, -2, 0] {
+            let at = SignedPosition::from((0, at));
+            terminal
+                .draw(|frame| {
+                    assert!(images.draw(frame, area, at, |i| i.get(&preview(7), 4, 2)));
+                    images.send_pictures(&mut out);
+                })
+                .unwrap();
+        }
+        let sent = String::from_utf8(out.0.take()).unwrap();
+        let codes: Vec<_> = sent.match_indices("a=T").collect();
+        assert_eq!(codes.len(), 1, "sent once");
+        assert!(sent[..codes[0].0].ends_with("i=2,"), "the one drawn");
+        assert!(codes[0].0 < sent.find(PLACEHOLDER).unwrap());
+    }
+
+    #[test]
+    fn terminals_that_paint_images_get_nothing_sent_apart() {
+        let mut images = Images::new(
+            Picker::halfblocks(),
+            tokio::sync::mpsc::unbounded_channel().0,
+        );
+        images.insert_ready(key(7), photo());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(4, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                let at = SignedPosition::from((0, 0));
+                assert!(images.draw(frame, frame.area(), at, |i| i.get(&preview(7), 4, 2)));
+            })
+            .unwrap();
+        assert!(images.transmits.is_empty());
     }
 
     #[test]
@@ -1202,13 +1508,11 @@ mod tests {
         let tx = tokio::sync::mpsc::unbounded_channel().0;
         let mut images = Images::new(Picker::halfblocks(), tx);
         images.insert_ready(key(1), DynamicImage::new_rgba8(8, 8));
-        assert!(images.has_sharp(&preview(1), 4, 2, false));
-        // The viewer asks before it knows it has room to draw it: under a
-        // popup it must still wait for a drawing of its own.
-        assert!(!images.has_sharp(&preview(1), 4, 2, true));
-        assert!(images.sharp(&preview(1), 4, 2, true).is_none());
-        assert!(images.sharp(&preview(1), 4, 2, false).is_some());
-        assert!(images.has_sharp(&preview(1), 4, 2, true));
+        images.frame = 5;
+        assert!(images.has_sharp(&preview(1), 4, 2));
+        assert_eq!(images.ready[&key(1)].used, 0);
+        assert!(images.sharp(&preview(1), 4, 2).is_some());
+        assert_eq!(images.ready[&key(1)].used, 5);
     }
 
     #[tokio::test]
@@ -1244,6 +1548,177 @@ mod tests {
         );
     }
 
+    /// The wait of a download that failed is over.
+    fn wait_over(images: &mut Images, file_id: i32) {
+        let Some(FileState::Failed { again, .. }) = images.files.get_mut(&file_id) else {
+            panic!("it didn't fail");
+        };
+        *again = Some(std::time::Instant::now());
+    }
+
+    #[test]
+    fn a_failed_download_is_tried_again_quietly_waiting_longer_each_time() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        let meta = Meta::detached(tokio::sync::mpsc::unbounded_channel().0);
+        let fetch = |images: &mut Images| {
+            images.want(&preview(3), 4, 2);
+            images.fetch(&meta);
+        };
+        let started = std::time::Instant::now();
+        images.on_downloaded(3, None);
+        fetch(&mut images);
+        assert!(meta.sent().is_empty(), "not yet");
+        let first = images.retry_at().expect("woken up for it");
+        assert!(first >= started + RETRY_AFTER);
+        assert!(first < started + RETRY_AFTER * 2);
+
+        wait_over(&mut images, 3);
+        fetch(&mut images);
+        fetch(&mut images);
+        let sent = meta.sent();
+        assert_eq!(sent.len(), 1, "tried again, once");
+        assert_eq!(sent[0].1["priority"], "low", "quietly, behind the rest");
+        assert_eq!(images.retry_at(), None);
+        assert!(images.is_broken(&preview(3)), "said to be all along");
+
+        // The same failure, told twice, counts once.
+        images.on_downloaded(3, None);
+        images.on_downloaded(3, None);
+        fetch(&mut images);
+        assert!(images.retry_at().unwrap() >= started + RETRY_AFTER * 2);
+        assert!(images.retry_at().unwrap() < started + RETRY_AFTER * 4);
+        assert_eq!(retry_wait(100), MAX_RETRY_WAIT);
+
+        // Off the screen, nothing wakes up for it.
+        images.fetch(&meta);
+        assert_eq!(images.retry_at(), None);
+        images.on_downloaded(3, Some("/nonexistent".into()));
+        assert!(!images.is_broken(&preview(3)));
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_cant_be_decoded_is_never_downloaded_again() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        let meta = Meta::detached(tokio::sync::mpsc::unbounded_channel().0);
+        // One of a message, and one about to be sent, which has no file to
+        // download at all.
+        images.on_downloaded(7, Some("/nonexistent".into()));
+        images.local_file(-1, "/nonexistent");
+        for id in [7, -1] {
+            images.want(&preview(id), 4, 2);
+            images.fetch(&meta);
+            images.on_built(rx.recv().await.unwrap());
+            assert!(images.is_broken(&preview(id)));
+            images.want(&preview(id), 4, 2);
+            images.fetch(&meta);
+            assert_eq!(images.retry_at(), None);
+        }
+        assert!(meta.sent().is_empty());
+        // Downloaded again, to be opened elsewhere, it's tried once more:
+        // what was wrong may have been that the file had gone.
+        images.on_downloaded(7, None);
+        assert!(images.is_broken(&preview(7)));
+        let path = std::env::temp_dir().join(format!("tuimeta-broken-{}.png", std::process::id()));
+        std::fs::write(&path, png(8, 8)).unwrap();
+        images.on_downloaded(7, Some(path.to_string_lossy().into_owned()));
+        images.want(&preview(7), 4, 2);
+        images.fetch(&meta);
+        images.on_built(rx.recv().await.unwrap());
+        assert!(!images.is_broken(&preview(7)));
+        assert!(images.get(&preview(7), 4, 2).is_some());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_failed_chat_photo_is_asked_for_again_after_a_while() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        let meta = Meta::detached(tokio::sync::mpsc::unbounded_channel().0);
+        let photo = ChatPhoto {
+            file_id: 4,
+            path: None,
+            thumbnail: None,
+        };
+        images.on_downloaded(4, None);
+        images.want_avatar(&photo, 4, 2);
+        images.fetch(&meta);
+        assert!(meta.sent().is_empty(), "not yet");
+        assert!(images.retry_at().is_some());
+        wait_over(&mut images, 4);
+        images.want_avatar(&photo, 4, 2);
+        images.fetch(&meta);
+        assert_eq!(meta.sent().len(), 1, "tried again");
+    }
+
+    #[test]
+    fn a_picture_past_a_popup_over_its_left_says_which_part_it_shows() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::Paragraph;
+
+        assert_eq!(marks().len(), 297);
+        let mut images = kitty();
+        // A number past a color's three bytes, as most are.
+        images.kitty_id = 0x0200_0000;
+        images.insert_ready(key(7), photo());
+        let mut terminal = Terminal::new(TestBackend::new(10, 4)).unwrap();
+        // Its first row scrolled away.
+        let (area, at) = (Rect::new(1, 0, 4, 4), SignedPosition::from((0, -1)));
+        let mut draw = |images: &mut Images, popup: &str| {
+            terminal
+                .draw(|frame| {
+                    assert!(images.draw(frame, area, at, |i| i.get(&preview(7), 4, 2)));
+                    let over = Rect::new(0, 0, popup.len() as u16, 1);
+                    frame.render_widget(Paragraph::new(popup.to_string()), over);
+                    images.mend(frame.buffer_mut());
+                })
+                .unwrap()
+                .buffer
+                .clone()
+        };
+        let bare = PLACEHOLDER.to_string();
+        let buf = draw(&mut images, "");
+        let start = buf[(1, 0)].symbol().to_string();
+        let said = |row: usize, col: usize| {
+            String::from_iter([PLACEHOLDER, marks()[row], marks()[col], marks()[2]])
+        };
+        assert_eq!(start, said(1, 0));
+        assert!((2..5).all(|x| buf[(x, 0)].symbol() == bare), "by the first");
+
+        let buf = draw(&mut images, "pop");
+        assert_eq!(buf[(3, 0)].symbol(), said(1, 2));
+        assert_eq!(buf[(4, 0)].symbol(), bare, "by the one before it");
+        let buf = draw(&mut images, "popup");
+        assert_eq!(buf[(4, 0)].symbol(), "p", "all covered");
+        assert!(images.drawn.is_empty());
+
+        // The same one drawn over it, as the viewer may: each says its own.
+        for (under, over) in [(1, 3), (3, 1)] {
+            let buf = terminal
+                .draw(|frame| {
+                    for x in [under, over] {
+                        let (area, at) = (Rect::new(x, 0, 4, 2), SignedPosition::from((0, 0)));
+                        assert!(images.draw(frame, area, at, |i| i.get(&preview(7), 4, 2)));
+                    }
+                    images.mend(frame.buffer_mut());
+                })
+                .unwrap()
+                .buffer;
+            let over = usize::from(over);
+            for row in 0..2 {
+                let at = |x: usize| buf[(x as u16, row as u16)].symbol();
+                assert_eq!(at(over), said(row, 0));
+                assert!((over + 1..over + 4).all(|x| at(x) == bare));
+                match under {
+                    1 => assert_eq!((at(1), at(2)), (&*said(row, 0), &*bare)),
+                    _ => assert_eq!((at(5), at(6)), (&*said(row, 2), &*bare)),
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_photo_cache_keeps_the_ones_drawn_lately() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1251,18 +1726,12 @@ mod tests {
         images.insert_ready(key(0), DynamicImage::new_rgba8(8, 8));
         for id in 1..MAX_READY as i32 + 10 {
             images.frame += 1;
-            assert!(
-                images.get(&preview(0), 4, 2, false).is_some(),
-                "still drawn"
-            );
+            assert!(images.get(&preview(0), 4, 2).is_some(), "still drawn");
             images.insert_ready(key(id), DynamicImage::new_rgba8(8, 8));
         }
         assert_eq!(images.ready.len(), MAX_READY);
-        assert!(images.get(&preview(0), 4, 2, false).is_some());
-        assert!(
-            images.get(&preview(1), 4, 2, false).is_none(),
-            "the oldest went"
-        );
+        assert!(images.get(&preview(0), 4, 2).is_some());
+        assert!(images.get(&preview(1), 4, 2).is_none(), "the oldest went");
     }
 
     #[test]
@@ -1365,7 +1834,7 @@ mod tests {
         // A detached client makes no requests, so a download would never end.
         images.fetch(&Meta::detached(tokio::sync::mpsc::unbounded_channel().0));
         images.on_built(rx.recv().await.unwrap());
-        assert!(images.get(&photo, 4, 2, false).is_some());
+        assert!(images.get(&photo, 4, 2).is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1530,15 +1999,10 @@ mod tests {
 
     #[test]
     fn a_kitty_terminal_is_told_to_delete_the_photos_dropped_by_the_number_they_were_sent_as() {
-        use ratatui::buffer::Buffer;
-        use ratatui::layout::Rect;
-        use ratatui::widgets::Widget;
-        use ratatui_image::sliced::{SignedPosition, SlicedImage};
-
         let mut images = kitty();
         images.insert_ready(key(7), photo());
         let mut buf = Buffer::empty(Rect::new(0, 0, 4, 2));
-        let image = images.get(&preview(7), 4, 2, false).unwrap();
+        let image = images.get(&preview(7), 4, 2).unwrap();
         SlicedImage::new(image, SignedPosition::from((0, 0))).render(buf.area, &mut buf);
         assert!(buf[(0, 0)].symbol().contains("i=1,a=T"), "sent as 1");
         assert_eq!(images.deletions(), None, "nothing dropped yet");

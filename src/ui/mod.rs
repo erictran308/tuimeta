@@ -26,6 +26,7 @@ use crate::notify::Notifications;
 use crate::picker::{ChatPicker, Choice};
 use crate::reactions::{self, ReactMenu};
 use crate::search;
+use crate::select::TextSelect;
 use crate::settings::{Settings, Side};
 use crate::text;
 use crate::theme::{Colors, Themes};
@@ -61,6 +62,7 @@ mod help;
 mod messages;
 mod motion;
 mod pin;
+mod select;
 pub(crate) mod threads;
 mod viewer;
 
@@ -86,6 +88,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Screen::Main => draw_main(frame, app, &colors),
     }
+    app.images.mend(frame.buffer_mut());
 }
 
 /// Chats you highlighted (`H`) stand out the most, then encrypted chats.
@@ -616,6 +619,7 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         || app.menu.is_some()
         || app.delete_menu.is_some()
         || app.react_menu.is_some()
+        || app.text_select.is_some()
         || app.photo_view.is_some()
         || app.picker.is_some()
         || app.confirm.is_some()
@@ -837,6 +841,9 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
             .collect();
         let yours: Vec<&str> = yours.iter().map(String::as_str).collect();
         draw_react(frame, chat_area, menu, &yours, colors);
+    }
+    if let Some(text_select) = &mut app.text_select {
+        select::draw(frame, chat_area, text_select, colors);
     }
 
     if let Some(picker) = &mut app.picker {
@@ -1803,8 +1810,8 @@ fn draw_composer(
     frame.render_widget(Line::from(hint_spans(placeholder, muted, colors)), text);
 }
 
-/// Rows the composer's text takes `width` columns wide: one a line, or as
-/// many as its lines wrap onto.
+/// Rows the composer's text (or the `v` popup's) takes `width` columns wide:
+/// one a line, or as many as its lines wrap onto.
 fn composer_rows(composer: &TextArea, width: u16) -> usize {
     if composer.wrap_mode() == WrapMode::None || width == 0 {
         return composer.lines().len();
@@ -2219,6 +2226,14 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             "  `h/j/k/l` choose · `Enter` react, or take yours back · `X` take yours back · `/` search · `Esc` close",
         ),
+        _ if app.text_select.as_ref().is_some_and(TextSelect::selecting) => (
+            Span::from(" VISUAL ").fg(colors.bg).bg(colors.accent),
+            "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting",
+        ),
+        _ if app.text_select.is_some() => (
+            normal,
+            "  `v` start selecting · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close",
+        ),
         _ if app.photo_view.is_some() => (
             normal,
             "  `h/l` older/newer photo · `j/k` zoom in/out · `o` open in its app · `y` copy · `Enter` or `Esc` close",
@@ -2254,24 +2269,24 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         {
             (
                 normal,
-                "  `j/k` move · `Enter` show or hide replies · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `g/G` first/last · `c` or `Esc` close",
+                "  `j/k` move · `Enter` show or hide replies · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `g/G` first/last · `c` or `Esc` close · `Q` close the feed",
             )
         }
         Focus::Messages if app.comments.is_some() && app.comments_focus => (
             normal,
-            "  `j/k` move · `Enter` replies, photo or video · `v` photo or video · `[ ]` its photos · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `g/G` first/last · `c` or `Esc` close",
+            "  `j/k` move · `Enter` replies, photo or video · `v` photo or video · `[ ]` its photos · `y` copy · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `h` the post · `g/G` first/last · `c` or `Esc` close · `Q` close the feed",
         ),
         Focus::Messages if app.feed.is_some() && app.comments.is_some() => (
             normal,
-            "  `l` comments · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `[ ]` carousel · `Enter` photo or video · `c` close comments · `j/k` another post, closing them",
+            "  `l` comments · `Space` pause · `,/.` seek · `m` mute · `f` full screen · `[ ]` carousel · `Enter` photo or video · `c` close comments · `j/k` another post, closing them · `Q` close the feed",
         ),
         Focus::Messages if app.feed.is_some() && app.playing.is_some() => (
             normal,
-            "  `Space` pause · `,/.` back/on 5 s · `m` mute · `f` full screen · `Esc` stop · `j/k` next/previous post · `[ ]` carousel · `o` open on the website · `h` back",
+            "  `Space` pause · `,/.` back/on 5 s · `m` mute · `f` full screen · `Esc` stop · `j/k` next/previous post · `[ ]` carousel · `o` open on the website · `h` back · `Q` close",
         ),
         Focus::Messages if app.feed.as_ref().is_some_and(|f| f.linked.is_some()) => (
             normal,
-            "  `Esc` on to the feed · `Enter` photo, video or link · `f` video full screen · `[ ]` photos · `c` comments · `o` open on the website · `y` copy · `r` reload · `Ctrl-o` back · `?` help · `q` quit",
+            "  `Esc` on to the feed · `Enter` photo, video or link · `f` video full screen · `[ ]` photos · `c` comments · `o` open on the website · `y` copy · `r` reload · `Ctrl-o` back · `Q` close · `?` help · `q` quit",
         ),
         Focus::Messages
             if app
@@ -2281,28 +2296,28 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         {
             (
                 normal,
-                "  `j/k` next/previous post · `[ ]` photos · `Enter` photo, video or link · `f` video full screen · `c` replies · `:following` / `:for-you` feeds · `o` open on threads.com · `y` copy · `r` reload · `gg/G` top/bottom · `h` back · `?` help · `q` quit",
+                "  `j/k` next/previous post · `[ ]` photos · `Enter` photo, video or link · `f` video full screen · `c` replies · `:following` / `:for-you` feeds · `o` open on threads.com · `y` copy · `r` reload · `gg/G` top/bottom · `h` back · `Q` close · `?` help · `q` quit",
             )
         }
         Focus::Messages if app.feed.is_some() => (
             normal,
-            "  `j/k` next/previous post · `[ ]` carousel · `Enter` photo or video · `f` video full screen · `o` open on instagram.com · `y` copy · `r` reload · `gg/G` top/bottom · `h` back · `s` find anyone · `:` commands · `?` help · `q` quit",
+            "  `j/k` next/previous post · `[ ]` carousel · `Enter` photo or video · `f` video full screen · `o` open on instagram.com · `y` copy · `r` reload · `gg/G` top/bottom · `h` back · `Q` close · `s` find anyone · `:` commands · `?` help · `q` quit",
         ),
         Focus::Messages if editing => (
             normal,
-            "  `i` edit · `Esc` cancel edit · `e` edit selected instead · `j/k` newer/older · `h` back",
+            "  `i` edit · `Esc` cancel edit · `e` edit selected instead · `j/k` newer/older · `v` select text · `O` show file · `h` back · `Q` close",
         ),
         Focus::Messages if attaching => (
             normal,
-            "  `i` add caption · `Esc` remove files · `a` attach more · `p` paste more · `r` reply · `j/k` newer/older · `h` back",
+            "  `i` add caption · `Esc` remove files · `a` attach more · `p` paste more · `r` reply · `j/k` newer/older · `v` select text · `O` show file · `h` back · `Q` close",
         ),
         Focus::Messages if replying => (
             normal,
-            "  `i` write reply · `Esc` cancel reply · `r` reply to selected instead · `j/k` newer/older · `Enter` open media · `h` back",
+            "  `i` write reply · `Esc` cancel reply · `r` reply to selected instead · `j/k` newer/older · `v` select text · `Enter` open media · `O` show file · `h` back · `Q` close",
         ),
         Focus::Messages => (
             normal,
-            "  `j/k` newer/older · `y` copy · `r` reply · `R` react · `X` unreact · `e` edit · `d` unsend · `Enter` open media · `i` write · `a` attach · `p` paste · `s` find anyone · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+            "  `j/k` newer/older · `y` copy · `v` select text · `r` reply · `R` react · `X` unreact · `e` edit · `d` unsend · `Enter` open media · `O` show file · `i` write · `a` attach · `p` paste · `s` find anyone · `gg/G` oldest/newest · `h` back · `Q` close · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
         ),
         Focus::Input if app.completion.as_ref().is_some_and(|c| !c.items.is_empty()) => (
             insert,
@@ -2339,6 +2354,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         || app.resizing.is_some()
         || app.delete_menu.is_some()
         || app.react_menu.is_some()
+        || app.text_select.is_some()
         || app.photo_view.is_some()
         || app.picker.is_some()
         || app.confirm.is_some();
@@ -2347,6 +2363,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         _ => Vec::new(),
     };
     let mut spans = pill(mode.bold(), Style::new(), colors);
+    let after_mode = spans.len();
     let muted = Style::new().fg(colors.muted);
     if context.is_empty() {
         spans.extend(hint_spans(&hints, muted, colors));
@@ -2360,20 +2377,32 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         let width = format!("  chat list {}%", app.settings.list_width());
         spans.push(Span::from(width).fg(colors.fg));
     }
-    if app.quit_deadline.is_some() {
-        spans.push(Span::from("  Closing… (q again to force)").fg(colors.warning));
+    let news = if app.quit_deadline.is_some() {
+        Some(Span::from("  Closing… (q again to force)").fg(colors.warning))
     } else if !app.opening.is_empty() {
-        spans.push(Span::from("  Downloading… opens when done").fg(colors.warning));
+        Some(Span::from("  Downloading… opens when done").fg(colors.warning))
+    } else if !app.revealing.is_empty() {
+        Some(Span::from("  Downloading… shows in the file manager when done").fg(colors.warning))
     } else if !app.copying.is_empty() {
-        spans.push(Span::from("  Downloading… copies when done").fg(colors.warning));
+        Some(Span::from("  Downloading… copies when done").fg(colors.warning))
     } else if app.pasting {
-        spans.push(Span::from("  Reading the clipboard…").fg(colors.warning));
+        Some(Span::from("  Reading the clipboard…").fg(colors.warning))
     } else if let Some(finding) = &app.finding {
         let what = truncate(&finding.request, 60);
         let looking = format!("  Looking for {what}… (Esc stops)");
-        spans.push(Span::from(looking).fg(colors.warning));
-    } else if let Some(message) = &app.status {
-        spans.push(Span::from(format!("  {message}")).fg(colors.error));
+        Some(Span::from(looking).fg(colors.warning))
+    } else {
+        let status = app.status.as_ref();
+        status.map(|message| Span::from(format!("  {message}")).fg(colors.error))
+    };
+    if let Some(news) = news {
+        // After the keys, or before them where it would be cut off.
+        let width: usize = spans.iter().chain([&news]).map(Span::width).sum();
+        let at = match width > usize::from(area.width) {
+            true => after_mode,
+            false => spans.len(),
+        };
+        spans.insert(at, news);
     }
     frame.render_widget(Line::from(spans), area);
 }

@@ -2,6 +2,27 @@
 
 Older versions' changes are in the git log.
 
+## Unreleased
+
+### Added
+
+- **`v` shows a message's text to copy part of it**, in a popup where vim's motions move (`h` `j` `k` `l`, `w` `b` `e`, `0` `$`, `g` `G`, `Ctrl-d` `Ctrl-u`), `v` starts and stops a selection and `y` copies it. It closes if the message is edited or deleted.
+- **`O` shows a message's photo or file in your file manager**, downloading it first: picked in Finder and Explorer, and in Linux file managers that answer FileManager1 (Nautilus, Dolphin, Nemo…); elsewhere its folder opens. Like a file opened with `Enter`, it's marked as from the internet.
+- **`Q` closes the open chat or feed**, leaving the chat list. `Ctrl-o` comes back to it, and a feed is as you left it (a post opened from a link isn't kept: `Ctrl-o` goes back to the link).
+
+### Fixed
+
+- **With kitty's image protocol (Ghostty, kitty), pictures first drawn under a popup or at a pane's edge no longer stay blank.** A picture went to the terminal inside the frame that first drew it, so one first drawn under a popup or cut off at the pane's edge could be lost, leaving its place blank until it was made again. Now each new picture is sent just before the frame that shows it, apart from the frame, and photos under a popup are drawn as usual.
+- **The part of a picture to the right of a popup shows right with kitty's image protocol**, rather than blank or as strips of another part.
+- **A photo or chat picture that failed to download is tried again** a minute later while it's still on screen, then less and less often, down to once an hour, instead of staying blank until the next start. It's quiet: no error in the status bar. Up to 512 chat pictures are kept, from 300.
+- **What the status bar has to say is no longer cut off.** Errors and "Downloading…" came after the list of keys, off the right of most windows in a chat. Now they come before it when they wouldn't fit after it.
+- **Files pasted or dropped while a popup is up no longer get attached behind it**, where the next Enter could send them.
+- **`Enter` and `y` on any photo of an album offer the links of its caption**, which only its last photo did.
+- **Keys work on non-US layouts and terminals that report Shift apart:** a capital command (`G`, `R`, `X`, `H`, `Q`, `O`) works when the terminal sends the small letter with Shift, and on a Russian (ЙЦУКЕН) or Ukrainian layout the keys move and act as their QWERTY twins, while typing goes in as it is.
+- **Copying and pasting work under Wayland compositors like sway**, where a copy used to go to X11 only, where nothing could paste it. A paste that takes longer than 10 seconds, as from a program that doesn't answer, is given up on.
+- **tuimeta no longer panics on its way out when the terminal is already gone**, a closed window or a dropped SSH connection.
+- Libraries with security advisories updated (rustix, pin-project-lite).
+
 ## 0.9.0 (2026-12-01)
 
 ### Added

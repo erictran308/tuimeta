@@ -7,6 +7,7 @@
 //! Keys: 1–9 or Tab / Shift-Tab switch scenes, t / T change the theme, q
 //! quits.
 
+use std::io::stdout;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -179,8 +180,12 @@ async fn show(dir: &Path) -> Result<()> {
 
     let mut keys = EventStream::new();
     let result = loop {
-        app.images.send_deletions(&mut terminal);
-        if let Err(e) = terminal.draw(|frame| ui::draw(frame, &mut app)) {
+        app.images.send_deletions(&mut stdout());
+        let drawn = terminal.draw(|frame| {
+            ui::draw(frame, &mut app);
+            app.images.send_pictures(&mut stdout());
+        });
+        if let Err(e) = drawn {
             break Err(e.into());
         }
         app.images.fetch(&meta);
@@ -210,8 +215,8 @@ async fn show(dir: &Path) -> Result<()> {
         }
     };
     app.images.drop_all();
-    app.images.send_deletions(&mut terminal);
-    ratatui::restore();
+    app.images.send_deletions(&mut stdout());
+    let _ = ratatui::try_restore();
     crate::tmux::restore();
     result
 }
