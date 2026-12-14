@@ -936,6 +936,9 @@ pub struct OpenChat {
     /// The history request in flight. Pages for any other request are
     /// stale and get dropped.
     pub loading: Option<Page>,
+    /// What came about messages while that page is on its way (`None`: it
+    /// was deleted), for once the page is in ([`Self::catch_up`]).
+    held: BTreeMap<i64, Option<meta::Message>>,
     /// There's nothing older than the oldest loaded message.
     pub all_loaded: bool,
     /// The encrypted backup opened while a page was on its way: what that
@@ -970,6 +973,7 @@ impl OpenChat {
             selected: None,
             scroll: None,
             loading: None,
+            held: BTreeMap::new(),
             all_loaded: false,
             reopened: false,
             older_failed: None,
@@ -1133,12 +1137,53 @@ impl OpenChat {
         self.replied.insert(reply_id, fetched);
     }
 
+    /// Notes that `page` is asked for, in place of any other on its way.
+    pub fn start_loading(&mut self, page: Page) {
+        self.loading = Some(page);
+        self.held.clear();
+    }
+
+    /// Keeps what came about message `id` while a page is on its way.
+    fn hold(&mut self, id: i64, message: Option<&meta::Message>) {
+        if self.loading.is_none() {
+            return;
+        }
+        // One still being sent is never in a page, and how that ends comes
+        // by itself.
+        if message.is_some_and(|m| m.state != meta::MessageState::Sent) {
+            self.held.remove(&id);
+            return;
+        }
+        self.held.insert(id, message.cloned());
+        if self.held.len() > MAX_FOLLOWED {
+            self.held.pop_first();
+        }
+    }
+
+    /// Once a page is in: applies again what came while it was on its way.
+    /// The helper may have put it together before that, and the messages it
+    /// was about weren't loaded to take it, or went as the page replaced
+    /// them.
+    pub fn catch_up(&mut self) {
+        let mut deleted = Vec::new();
+        for (id, message) in std::mem::take(&mut self.held) {
+            match message {
+                Some(message) => self.upsert(&message),
+                None => deleted.push(id),
+            }
+        }
+        // Last, and whether they're loaded or not: a reply in the page, or
+        // one that came before the deletion, may quote them.
+        self.remove(&deleted);
+    }
+
     /// A message the helper sent: a new one, or a new copy of one that's
     /// loaded (edited, reacted to, sent). A new one joins while the newest
     /// messages are loaded. One that arrives late, older than the newest
     /// loaded, joins at its place among the loaded ones; anything older
     /// loads with its page.
     pub fn upsert(&mut self, message: &meta::Message) {
+        self.hold(message.id, Some(message));
         if let Some(msg) = self.messages.get_mut(&message.id) {
             msg.set_body(Msg::from(message));
             if let Some(reply) = self.reply.as_mut().filter(|r| r.id == message.id) {
@@ -1245,6 +1290,7 @@ impl OpenChat {
 
     /// Swaps a message sent under a temporary id for the network's copy.
     pub fn replace(&mut self, old_id: i64, message: &meta::Message) {
+        self.hold(message.id, Some(message));
         // Not loaded if an older part of the chat is shown; it loads with the rest.
         if self.messages.remove(&old_id).is_none() {
             return;
@@ -1270,6 +1316,7 @@ impl OpenChat {
     /// to the message next to it, and replies to them say it was deleted.
     pub fn remove(&mut self, message_ids: &[i64]) {
         for &id in message_ids {
+            self.hold(id, None);
             self.messages.remove(&id);
             // The cursor stays about where you left it, on the next message
             // up (or down). Following the newest again marks read what
@@ -1882,6 +1929,117 @@ pub(crate) mod tests {
             [5, 10, 11, 12, 15, 20],
             "the whole chat is loaded, so it's the first"
         );
+    }
+
+    #[test]
+    fn what_comes_while_a_page_loads_isnt_lost_to_it() {
+        let copy = |id: i64, text: &str| meta_message(serde_json::json!({"id": id, "text": text}));
+        // Going back: 7 came, 6 was edited and 5 deleted after the helper put
+        // the page together, and tuimeta heard of it first.
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(10..13));
+        open.start_loading(Page::Older(10));
+        open.upsert(&copy(7, "late"));
+        open.upsert(&copy(6, "first"));
+        open.upsert(&copy(6, "edited"));
+        open.remove(&[5]);
+        assert_eq!(ids(&open), [10, 11, 12]);
+        open.loading = None;
+        open.add_page(
+            Page::Older(10),
+            page(4..7).into_iter().chain(page(8..10)).collect(),
+        );
+        open.catch_up();
+        assert_eq!(ids(&open), [4, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(open.messages[&6].text, "edited");
+        assert_eq!(open.selected, None, "still following the newest");
+
+        // The first page replaces what came before it.
+        let mut open = OpenChat::new(1);
+        open.start_loading(Page::Latest);
+        open.upsert(&copy(11, "late"));
+        open.loading = None;
+        open.add_page(
+            Page::Latest,
+            page(10..11).into_iter().chain(page(12..13)).collect(),
+        );
+        open.catch_up();
+        assert_eq!(ids(&open), [10, 11, 12]);
+
+        // Older than the page: it loads with its own.
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(10..13));
+        open.start_loading(Page::Older(10));
+        open.upsert(&copy(3, "older"));
+        open.loading = None;
+        open.add_page(Page::Older(10), page(8..10));
+        open.catch_up();
+        assert_eq!(ids(&open), [8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn a_message_deleted_while_a_page_loads_is_quoted_by_no_reply() {
+        let reply = |id: i64| {
+            meta_message(serde_json::json!({"id": id, "text": "ok", "reply_to":
+                {"message_id": 3, "sender_id": 2, "text": "taken back"}}))
+        };
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(10..13));
+        open.start_loading(Page::Older(10));
+        // A reply comes, then what it answers goes; the page has another
+        // reply to it, from before that.
+        open.upsert(&reply(20));
+        let quoted = |open: &OpenChat, id: i64| {
+            let reply = open.messages[&id].reply_to.as_ref().unwrap();
+            reply.quoted.is_some()
+        };
+        assert!(quoted(&open, 20), "the test's quote is read");
+        open.remove(&[3]);
+        open.loading = None;
+        let older = reply(9);
+        open.add_page(Page::Older(10), vec![(9, Msg::from(&older))]);
+        open.catch_up();
+        for id in [9, 20] {
+            assert!(!quoted(&open, id), "{id} quotes it");
+            assert!(matches!(open.replied.get(&id), Some(Fetched::Missing)));
+        }
+    }
+
+    #[test]
+    fn a_message_sent_while_a_page_loads_is_there_once() {
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(10..13));
+        open.start_loading(Page::Older(10));
+        let mine = |id: i64, state: &str| {
+            meta_message(
+                serde_json::json!({"id": id, "text": "mine", "outgoing": true, "state": state}),
+            )
+        };
+        open.upsert(&mine(50, "pending"));
+        open.replace(50, &mine(48, "sent"));
+        open.upsert(&mine(60, "pending"));
+        open.set_failed(60);
+        open.loading = None;
+        open.add_page(Page::Older(10), page(8..10));
+        open.catch_up();
+        assert_eq!(ids(&open), [8, 9, 10, 11, 12, 48, 60]);
+        assert_eq!(open.messages[&60].state, SendState::Failed);
+    }
+
+    #[test]
+    fn what_came_before_a_page_was_asked_for_isnt_applied_after_it() {
+        let copy = |text: &str| meta_message(serde_json::json!({"id": 11, "text": text}));
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(10..13));
+        open.start_loading(Page::Older(10));
+        open.upsert(&copy("first"));
+        open.loading = None; // called off
+        open.upsert(&copy("second"));
+        open.start_loading(Page::Older(10));
+        open.loading = None;
+        open.add_page(Page::Older(10), page(8..10));
+        open.catch_up();
+        assert_eq!(open.messages[&11].text, "second");
     }
 
     #[test]

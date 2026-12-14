@@ -1951,7 +1951,14 @@ impl App {
         if has_more && backup_more && matches!(page, Page::Latest | Page::Older(_)) {
             open.all_loaded = false;
         }
+        // As in `on_deleted`: the cursor may land on another message.
+        let before = open.cursor_id();
+        open.catch_up();
+        let landed = open.cursor_id().filter(|&after| Some(after) != before);
         let short = open.messages.len() < MIN_LOADED && got > 0;
+        if let Some(id) = landed {
+            self.just_changed(id);
+        }
         if let Some(network) = reopened {
             self.reopen_encrypted_history(network);
         }
@@ -3183,7 +3190,7 @@ impl App {
         }
         // The page replaces the loaded messages when it arrives.
         let page = Page::Around(id);
-        open.loading = Some(page);
+        open.start_loading(page);
         self.meta.load_history(open.chat_id, page, HISTORY_PAGE);
     }
 
@@ -4883,7 +4890,7 @@ impl App {
             return;
         }
         let page = open.oldest_id().map_or(Page::Latest, Page::Older);
-        open.loading = Some(page);
+        open.start_loading(page);
         self.meta.load_history(open.chat_id, page, HISTORY_PAGE);
     }
 
@@ -4899,7 +4906,7 @@ impl App {
             return;
         };
         let page = Page::Newer(newest);
-        open.loading = Some(page);
+        open.start_loading(page);
         self.meta.load_history(open.chat_id, page, HISTORY_PAGE);
     }
 
@@ -12327,6 +12334,68 @@ mod tests {
             asked + 1,
             "asked again a while later"
         );
+    }
+
+    #[test]
+    fn a_message_and_a_deletion_that_beat_their_page_here_count_in_it() {
+        let mut app = test_app("history-beaten");
+        let chat = 104;
+        let mut open = OpenChat::new(chat);
+        open.upsert(&incoming(&app, 50 << 8, "hi"));
+        app.open = Some(open);
+        app.load_older_messages();
+        let page = app.open.as_ref().unwrap().loading.unwrap();
+        let on = |app: &App, id: i64, text: &str| Message {
+            chat_id: chat,
+            ..incoming(app, id, text)
+        };
+        let late = on(&app, 41 << 8, "missed while offline");
+        app.on_meta(MetaEvent::Message(Box::new(late)));
+        app.on_meta(MetaEvent::MessagesDeleted {
+            chat_id: chat,
+            message_ids: vec![42 << 8],
+        });
+        let messages = [40, 42, 43].map(|n| on(&app, n << 8, "older")).into();
+        app.on_meta(MetaEvent::History {
+            chat_id: chat,
+            page,
+            messages: Some(messages),
+            has_more: true,
+            backup_more: false,
+        });
+        let open = app.open.as_ref().unwrap();
+        let ids: Vec<i64> = open.messages.keys().map(|id| id >> 8).collect();
+        assert_eq!(ids, [40, 41, 43, 50]);
+    }
+
+    #[test]
+    fn enter_waits_when_a_page_comes_without_the_message_jumped_to() {
+        let mut app = test_app("history-jump-deleted");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let base = app.open.as_ref().unwrap().newest_id().unwrap() + 1_000_000;
+        app.jump_to_message(base + 1);
+        // Unsent after the helper put the page together, and told first.
+        app.on_meta(MetaEvent::MessagesDeleted {
+            chat_id,
+            message_ids: vec![base + 1],
+        });
+        let messages = vec![
+            incoming_file(&app, base, 4242, ""),
+            incoming_file(&app, base + 1, 4343, ""),
+        ];
+        app.on_meta(MetaEvent::History {
+            chat_id,
+            page: Page::Around(base + 1),
+            messages: Some(messages),
+            has_more: true,
+            backup_more: false,
+        });
+        assert_eq!(app.open.as_ref().unwrap().cursor_id(), Some(base));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let status = app.status.take().unwrap_or_default();
+        assert!(status.contains("press Enter again"), "{status}");
+        assert!(sent_with(&app, "download").is_empty() && app.opening.is_empty());
     }
 
     #[test]
