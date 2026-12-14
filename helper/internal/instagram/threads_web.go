@@ -174,7 +174,8 @@ func cookieSafe(s string) bool {
 // newThreadsWeb is the client threads.com's requests go through: Chrome's
 // handshake, no proxy from the environment, no cookie jar (the session's
 // cookies are sent by hand), and no redirect followed by itself, so one to
-// the login page or a checkpoint is seen.
+// the login page or a checkpoint is seen. instagram.com's scripts are
+// fetched through one of its own, which never has a cookie (feed_query.go).
 func newThreadsWeb() *http.Client {
 	cli := req.WithTransportOverride(httpSettings(), req.C().ImpersonateChrome()).Compile()
 	cli.Jar = nil
@@ -487,17 +488,22 @@ func graphqlData(body []byte) (json.RawMessage, error) {
 			return nil, errStaleQuery
 		case strings.Contains(msg, "login") || strings.Contains(msg, "logged out"):
 			return nil, errLoggedOutPage
-		case strings.Contains(msg, "rate limit") || strings.Contains(msg, "too many"):
+		case e.Code == codeRateLimited || strings.Contains(msg, "rate limit") || strings.Contains(msg, "too many"):
 			return nil, errThreadsRateLimited
 		}
 	}
 	return nil, errThreadsPage
 }
 
-// bundle fetches one of the website's JavaScript files, as a page's script
-// with crossorigin is fetched: without cookies, and only from Instagram's
-// static host.
+// bundle fetches one of threads.com's JavaScript files.
 func (t *Threads) bundle(ctx context.Context, as browser.Identity, raw string) (string, error) {
+	return fetchBundle(ctx, t.web, as, threadsBase, raw)
+}
+
+// fetchBundle fetches one of site's JavaScript files (threads.com's or
+// instagram.com's), as a page's script with crossorigin is fetched: without
+// cookies, and only from Instagram's static host.
+func fetchBundle(ctx context.Context, web *http.Client, as browser.Identity, site, raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Host != "static.cdninstagram.com" || !strings.HasPrefix(u.Path, "/rsrc.php/") {
 		return "", errNotCDN
@@ -510,12 +516,12 @@ func (t *Threads) bundle(ctx context.Context, as browser.Identity, raw string) (
 	hints(h, as, false)
 	h.Del("dpr")
 	h.Set("accept", "*/*")
-	h.Set("origin", threadsBase)
-	h.Set("referer", threadsBase+"/")
+	h.Set("origin", site)
+	h.Set("referer", site+"/")
 	h.Set("sec-fetch-dest", "script")
 	h.Set("sec-fetch-mode", "cors")
 	h.Set("sec-fetch-site", "cross-site")
-	resp, err := t.web.Do(r)
+	resp, err := web.Do(r)
 	if err != nil {
 		return "", netError(ctx, err)
 	}

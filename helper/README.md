@@ -91,7 +91,7 @@ link or another user's; every file 0600, umask 077 on Unix):
 | `helper.log` | connection states and error kinds; moved to `helper.log.1` at startup once past 4 MB; opened only as a plain file of yours, never through a link in its place |
 | `crash.log` | the Go runtime's report of a crash nothing could recover from (a panic in one of a library's own goroutines), since stderr goes nowhere; it can quote what the crash was about, a message's words included, and never leaves this folder; emptied at startup once past 1 MB; opened only as a plain file of yours, never through a link in its place |
 | `ids.json` | the chat and person ids handed to tuimeta, by network-side id |
-| `<network>/` | the login session (cookies; for Messenger, the encrypted chats' keys and messages; for WhatsApp, the linked device's keys and the chats and messages it has; for Threads, also `catalog.json`, how threads.com's queries are asked once they had to be read again from its JavaScript) |
+| `<network>/` | the login session (cookies; for Messenger, the encrypted chats' keys and messages; for WhatsApp, the linked device's keys and the chats and messages it has; for Instagram, also `feed_query.json`, and for Threads `catalog.json`: how the website asks for its feed, and Threads for replies, once that had to be read again from its JavaScript) |
 | `files/<network>/` | downloads, named by a hash and a cleaned-up file name (a picture, video or recording never under another kind's extension: its type's, a media one, or `.bin`) |
 | `fake/<network>/` | downloads in `--fake` mode |
 
@@ -127,7 +127,9 @@ What goes to Instagram without tuimeta asking, and why it's kept:
 
 - At connect (and when Instagram asks for a fresh start, and every 20 hours)
   the inbox page and the inbox query, as the web client loads them. They only
-  read.
+  read. When the page leaves out who's logged in, a saved session is tried
+  again up to five times, further and further apart, before it's said to be
+  over: Instagram serves such a page now and then to one that's fine.
 - A websocket (DGW "lightspeed") subscribed to the message sync, with DGW's
   pings and frame acknowledgements. Those say an update reached this client,
   not that anyone read it.
@@ -145,7 +147,9 @@ What goes to Instagram without tuimeta asking, and why it's kept:
 - The home feed (`load_feed`) is the query instagram.com's home page
   sends for it: `POST https://www.instagram.com/graphql/query`,
   `PolarisFeedRootPaginationCachedQuery_subscribe` (persisted document
-  `29614052288226084`, answered in `xdt_api__v1__feed__timeline__connection`),
+  `30916418781299232`, as the website's code of 2026-12-14 names it; it
+  changes now and then, and the flags with it, see the next point; answered
+  in `xdt_api__v1__feed__timeline__connection`),
   a page of 12 rows at a time, with the session's cookies and the page
   tokens instameow keeps from the page it loaded at login (`fb_dtsg`, `lsd`
   and the rest, as its own GraphQL requests send them). Its variables are
@@ -163,7 +167,10 @@ What goes to Instagram without tuimeta asking, and why it's kept:
   one that found the session over says so. Meta's "please log in"
   (1357001), or a redirect to the login or a challenge page, says the
   session has ended; a rate limit,
-  checkpoint or consent named in GraphQL's errors says so too. An answer in
+  checkpoint or consent named in GraphQL's errors says so too, and so does
+  a page served in the answer's place whose title is of a challenge or
+  "please wait" (a login page at any other address says nothing: sessions
+  that are fine get one now and then). An answer in
   several JSON values gives the first page among them, and `helper.log`
   counts the parts (`feed page in parts`), since what comes after it isn't
   read. The web
@@ -207,6 +214,37 @@ What goes to Instagram without tuimeta asking, and why it's kept:
   address), an HTML page's kind by its title (`login`, `error`, `wait`, …),
   and, for JSON, where it broke, how many values came before and the first
   error's code.
+- When Instagram stops answering the feed's query with a page (an unknown
+  document, a variable it now needs, or an error status or an answer with no
+  feed in it that names no other trouble: not a rate limit, the session, the
+  page's tokens or the connection), how the website asks for it is read
+  again (`feed_query.go`): instagram.com's home page is loaded once, as a
+  navigation with the session's cookies, read only for its list of scripts
+  and its feature gates; then its scripts, in the page's order and six at a
+  time, `GET https://static.cdninstagram.com/rsrc.php/…` without cookies as
+  a page's scripts are fetched, until the query and any flag this helper
+  doesn't know are found (on 2026-12-14, the third script of about 400). At
+  most 60 MB, the home page at most once in ten minutes (an hour when the
+  query turns out not to have changed), and at most two minutes of one load:
+  called off or out of time, the next one goes on from there, without the
+  page, and a logout or another login ends it. Comments and a linked post
+  load meanwhile. Only a definition of
+  that name which the website's code marks as a query is used, and the page
+  is asked for once more if it's not the one that failed. The new one asks
+  with what's described above and nothing more: a flag known, built in or
+  from an earlier reading, keeps its value, a new one is worked out from
+  the page's gates (off while its code isn't found), and a variable this
+  helper doesn't know goes as null. A home page
+  that names nobody, as Instagram serves now and then to a session that's
+  fine, isn't used: its scripts and gates are a visitor's. Once a post, or a
+  page of nothing but ads and rows known to hold none, has come with the new
+  query, it's kept in `instagram/feed_query.json` until a helper
+  with another query built in, or `logout`; until then, each load asks as
+  before first, and with the new one only where that fails (one request
+  more), and the new one is let go of when it's refused or its posts don't
+  read. A script that fails, or takes over 40 seconds, is asked for once
+  more, and the lookup gives up after twelve that failed twice. A hash of the address of each script that held none of
+  it (at most 5000) is kept there either way. `helper.log` gets counts only.
 - A post's comments (`load_comments`) are the requests its page on
   instagram.com makes, GETs from that page (its address as the referer):
   `/api/v1/media/<media pk>/comments/?can_support_threading=true&permalink_enabled=false`,
@@ -225,7 +263,8 @@ What goes to Instagram without tuimeta asking, and why it's kept:
   `/api/v1/media/<media pk>/info/`, the pk worked out from the link's code
   (its letters are the pk's digits in base 64), and the answer kept only
   if it's the post of that code. It shares the feed's lock and gap, waits
-  its turn behind the feed's loads, and tells Instagram nothing more than
+  its turn behind the feed's loads (but for one reading the website's code
+  again), and tells Instagram nothing more than
   opening the post on its website. When another post's link is opened, or
   tuimeta leaves the post before it came (`cancel`), it's called off: still
   waiting its turn, it's never sent; already sent, it reached Instagram all
@@ -450,7 +489,9 @@ kept message to then is noted (`tuimeta_e2ee_gap`, the newest 16), and read
 from the backup before anything older:
 those pages are decrypted, applied as history (no events but for messages
 landing among ones already given, which come as late messages; nothing counted
-unread, disappeared ones left out) and never kept on disk, nor are changes
+unread, disappeared and unsent ones left out, and so is one with an edit, a
+reaction or an unsend filed with it that doesn't decrypt, since it may have
+been unsent: `helper.log` counts those) and never kept on disk, nor are changes
 to them: a reaction or edit you make here to one of them shows again after a
 restart only if the backup has it (tuimeta uploads nothing to it). Their files are
 fetched as any encrypted file is, from the path the backup gives on
@@ -477,6 +518,11 @@ What goes to Facebook without tuimeta asking, and why it's kept:
   socket (DGW "lightspeed") with the sync of the mailbox and contacts and the
   first page of threads, as the web client loads them, and a new token for
   the encrypted chats whenever theirs runs out. They only read.
+- On accounts where Facebook has turned its "open write" mailbox on, the
+  newest threads again after the socket reconnects, and when it says the
+  mailbox changed without saying how: three seconds later, at most every 30
+  seconds (messagix does this since December 2026). That only reads too, and
+  a message found this way counts as any new one.
 - The socket's pings every 10 seconds and its frame acknowledgements: they
   say an update reached this client, not that anyone read it.
 - Lookups that only read: the details of someone about to be shown who isn't
@@ -485,8 +531,13 @@ What goes to Facebook without tuimeta asking, and why it's kept:
   waiting, anyone past that asked about the next time they're seen), of a
   thread seen only by its key (`CreateThreadTask` without content), of an
   encrypted group (`GetGroupInfo`), older threads and messages as
-  `load_chats` and `history` page back, and a message again when a file's
-  address has expired.
+  `load_chats` and `history` page back, the messages between a chat's newest
+  and those known here when Messenger gives it without them (after a
+  reconnect: the newest threads come with a few messages each), as `history`
+  asks for them, a page at a time and at most 20 at once (two, when they
+  turn out to have all come live), only for a chat tuimeta has asked the
+  history of in this run, and a message again when a file's address has
+  expired.
 - The encrypted chats' socket, connected as an active (not passive) device so
   messages are delivered to it, with its keepalive pings and prekey uploads
   when the server runs low.

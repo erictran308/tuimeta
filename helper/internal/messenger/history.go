@@ -4,9 +4,11 @@ package messenger
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
+	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 
 	"github.com/erictran308/tuimeta/helper/internal/backend"
 	"github.com/erictran308/tuimeta/helper/internal/history"
@@ -45,9 +47,9 @@ func (m *Messenger) History(ctx context.Context, ref backend.ChatRef, q history.
 			oldest = m.oldestFB(c)
 		}
 		key, thread := c.key, c.threadKey()
-		m.mu.Unlock()
 		if (!need && !fromBackup) || fetches >= MaxHistoryFetches {
-			page = m.gave(ref.ID, page)
+			page = m.gave(c, page)
+			m.mu.Unlock()
 			if need && len(page.Messages) == 0 && readBackup {
 				// The backup ran out as this request did, with nothing to
 				// give yet: what's older is Facebook's, and asked for next
@@ -56,6 +58,7 @@ func (m *Messenger) History(ctx context.Context, ref backend.ChatRef, q history.
 			}
 			return page, nil
 		}
+		m.mu.Unlock()
 		fetch := func() error { return m.fetchOlder(ctx, key, thread, oldest) }
 		if fromBackup {
 			fetch = func() error {
@@ -65,25 +68,25 @@ func (m *Messenger) History(ctx context.Context, ref backend.ChatRef, q history.
 			}
 		}
 		if err := fetch(); err != nil {
-			if fromBackup {
-				// What's here still answers, held at where the backup was
-				// read to, as before (more is said, and asked again on the
-				// next scroll): handing Facebook's older messages out now
-				// would leave the backup's for between pages already shown.
-				// A chat whose pages keep failing stops reading the backup
-				// (MaxBackupFailures), and then they come.
-				// With nothing above where the backup was read to (a chat
-				// with none of its own encrypted messages here yet), what's
-				// here answers whole: the backup's, once read, come as late
-				// ones among them, rather than the chat showing nothing.
-				m.mu.Lock()
-				if c, cerr := m.chatOf(ref.ID); cerr == nil {
-					if page = m.pageOf(c, q); len(page.Messages) == 0 {
-						page = c.log.Page(q)
-					}
+			// What's here still answers, held at where the backup was read
+			// to, as before (more is said, and asked again on the next
+			// scroll): handing Facebook's older messages out now would leave
+			// the backup's for between pages already shown. A chat whose
+			// pages keep failing stops reading the backup
+			// (MaxBackupFailures), and then they come.
+			// With nothing above where the backup was read to (a chat with
+			// none of its own encrypted messages here yet), what's here
+			// answers whole: the backup's, once read, come as late ones
+			// among them, rather than the chat showing nothing.
+			page = history.Page{}
+			m.mu.Lock()
+			if c, cerr := m.chatOf(ref.ID); cerr == nil {
+				if page = m.pageOf(c, q); len(page.Messages) == 0 && fromBackup {
+					page = c.log.Page(q)
 				}
-				m.mu.Unlock()
+				page = m.gave(c, page)
 			}
+			m.mu.Unlock()
 			// Nothing to give is the failure, so it's said: an empty page
 			// would have the app ask again at once while the backup has
 			// more, or take the chat's start for found when it hasn't (its
@@ -92,31 +95,27 @@ func (m *Messenger) History(ctx context.Context, ref backend.ChatRef, q history.
 				return history.Page{}, err
 			}
 			hlog.Info("messenger: older messages didn't come", hlog.Kind(err))
-			return m.gave(ref.ID, page), nil
+			return page, nil
 		}
 	}
 }
 
-// gave notes page as given to the app for chat id, and returns it, saying
-// whether the chat's backup still has pages to read. Only that keeps the
-// app asking at a page that brought nothing older: HasMore can also be
-// Facebook's history from before the chat was encrypted, and while its
-// pages keep failing to come, every key at the top would ask again. A gap's
-// pages count too, though they bring nothing older: each request reads one
-// (needsBackup), so the asking ends with the gap, and a page that fails
-// isn't asked for again at once (the app's RETRY_OLDER).
-func (m *Messenger) gave(id int64, page history.Page) history.Page {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, err := m.chatOf(id)
-	if err != nil {
-		return page
-	}
+// gave notes page as given to the app for c, and returns it, saying whether
+// the chat's backup still has pages to read; m.mu is held since the page was
+// made, so that whatever comes among its messages after is reported. Only
+// that (BackupMore) keeps the app asking at a page that brought nothing
+// older: HasMore can also be Facebook's history from before the chat was
+// encrypted, and while its pages keep failing to come, every key at the top
+// would ask again. A gap's pages count too, though they bring nothing older:
+// each request reads one (needsBackup), so the asking ends with the gap, and
+// a page that fails isn't asked for again at once (the app's RETRY_OLDER).
+func (m *Messenger) gave(c *chat, page history.Page) history.Page {
 	page.BackupMore = c.backupMore && len(c.backupSpans) > 0 && m.backupOpen() && !c.kindUnknown()
 	if len(page.Messages) > 0 {
 		if first := page.Messages[0].ID; c.given == 0 || first < c.given {
 			c.given = first
 		}
+		m.fillHoles()
 	}
 	return page
 }
@@ -176,44 +175,156 @@ func isEvent(msg *message) bool { return len(msg.netID) > 9 && msg.netID[:9] == 
 // fetchOlder asks Messenger for the page of messages before oldest (or the
 // newest, with none) and waits for it to be applied.
 func (m *Messenger) fetchOlder(ctx context.Context, key, thread int64, oldest *message) error {
+	done, err := m.pageTurn(ctx, key, forUser)
+	if err != nil {
+		return err
+	}
+	defer done()
+	netID, ms := "", m.now().UnixMilli()
+	if oldest != nil {
+		netID, ms = oldest.netID, oldest.ms
+	}
+	// still reports whether oldest is the oldest known.
+	still := func(c *chat) bool {
+		now := m.oldestFB(c)
+		return now == nil && oldest == nil || now != nil && now.netID == netID
+	}
+	m.mu.Lock()
+	c := m.chats[key]
+	came := c == nil || !still(c)
+	m.mu.Unlock()
+	if came {
+		return nil // with the page this one waited for
+	}
+	for again := true; again; {
+		if err := m.fetchBefore(ctx, key, thread, &asking{rank: forUser, netID: netID, ms: ms}); err != nil {
+			return err
+		}
+		again = false
+		m.locked(func() {
+			c := m.chats[key]
+			if c == nil || !still(c) || c.log.Complete() {
+				return
+			}
+			// Nothing older came: there's nothing older to show, unless
+			// that was the late answer to a page given up on, an empty one
+			// not saying where it's from.
+			if c.strays > 0 {
+				c.strays--
+				again = true
+				return
+			}
+			c.fbHistory = false
+			c.refreshComplete()
+		})
+	}
+	return nil
+}
+
+// asking is a page of a chat's messages asked for: the ones before the
+// message with netID, sent at ms, or the newest, without one.
+type asking struct {
+	rank  rank
+	netID string
+	ms    int64
+	// with is whether that message is to come with them (refreshURL), and
+	// found whether it did.
+	with, found bool
+	// hole is the hole the page is to fill, if it's for one (missed.go).
+	hole *hole
+	// stop calls it off, for the reason given (giveWay, dropped).
+	stop context.CancelCauseFunc
+	// since is when it was asked for, and came is closed once the page is
+	// applied.
+	since time.Time
+	came  chan struct{}
+}
+
+// answers reports whether u may be the page a asked for, the only one on
+// its way (pageTurn): Messenger doesn't say, and gives a chat's newest
+// messages unasked too. Those end past the one a goes back from, or are
+// that one alone, though there are more before it. A page that should have
+// that one and doesn't (it's gone from Messenger) ends right before it, not
+// further back, as a hole's that comes after it gave way may; a.found says
+// whether it came. m.mu is held.
+func (c *chat) answers(a *asking, u *table.UpsertMessages) bool {
+	n := len(u.Messages)
+	if n == 0 || a.netID == "" {
+		return true
+	}
+	last := u.Messages[n-1]
+	if a.with {
+		a.found = slices.ContainsFunc(u.Messages, func(wm *table.WrappedMessage) bool { return wm.MessageId == a.netID })
+		return a.found || last.TimestampMs <= a.ms && !c.knows(last.TimestampMs, a.ms, a.netID)
+	}
+	if n == 1 && last.MessageId == a.netID {
+		return !u.Range.HasMoreBefore
+	}
+	return last.TimestampMs <= a.ms
+}
+
+// answered ends the wait for the page asked for; m.mu is held.
+func (c *chat) answered() {
+	close(c.asking.came)
+	c.asking = nil
+}
+
+// maxLate bounds a chat's late, and maxStrays its strays: how many times
+// more the chat's start is asked for before it's believed.
+const (
+	maxLate   = 16
+	maxStrays = 2
+)
+
+// fetchBefore asks Messenger for the page a says, of the chat with key,
+// and waits for it to be applied: errGaveWay or errDropped if it was called
+// off. The chat's pageTurn is had.
+func (m *Messenger) fetchBefore(ctx context.Context, key, thread int64, a *asking) error {
 	meta, err := m.connected()
 	if err != nil {
 		return err
 	}
-	task := &socket.FetchMessagesTask{ThreadKey: thread, SyncGroup: 1, Cursor: meta.Cursor(1)}
-	if oldest != nil {
-		task.ReferenceTimestampMs = oldest.ms
-		task.ReferenceMessageId = oldest.netID
-	} else {
-		task.ReferenceTimestampMs = m.now().UnixMilli()
+	task := &socket.FetchMessagesTask{ThreadKey: thread, SyncGroup: 1, Cursor: meta.Cursor(1),
+		ReferenceTimestampMs: a.ms, ReferenceMessageId: a.netID}
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	a.stop, a.since, a.came = stop, time.Now(), make(chan struct{})
+	var c *chat
+	m.locked(func() {
+		if c = m.chats[key]; c != nil {
+			c.asking = a
+			c.giveWay()
+		}
+	})
+	if c == nil {
+		return errNotConnected
 	}
-	woke := make(chan struct{})
-	m.mu.Lock()
-	m.waiters[key] = append(m.waiters[key], woke)
-	before := 0
-	if c := m.chats[key]; c != nil {
-		before = c.log.Len()
-	}
-	m.mu.Unlock()
+	defer m.locked(func() {
+		if c.asking != a {
+			return
+		}
+		c.asking = nil // given up on
+		c.strays = min(c.strays+1, maxStrays)
+		if a.with {
+			c.late = append(c.late, a.netID)
+			c.late = c.late[max(0, len(c.late)-maxLate):]
+		}
+	})
 	if _, err := m.run(ctx, "history", task); err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		return err
 	}
 	// The page comes in the answer or soon after on the socket.
 	timer := time.NewTimer(HistoryWait)
 	defer timer.Stop()
 	select {
-	case <-woke:
+	case <-a.came:
 	case <-timer.C:
 		return errNotConnected
 	case <-ctx.Done():
-		return ctx.Err()
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if c := m.chats[key]; c != nil && c.log.Len() == before && !c.log.Complete() {
-		// Nothing older came: there's nothing older to show.
-		c.fbHistory = false
-		c.refreshComplete()
+		return context.Cause(ctx)
 	}
 	return nil
 }

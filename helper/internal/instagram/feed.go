@@ -37,14 +37,11 @@ import (
 )
 
 const (
-	// feedPath is where the web client sends its feed query, on
-	// www.instagram.com, and feedQuery, feedDocID and feedRoot are the
-	// query's name, its persisted document and the field it answers in,
-	// as the website's own request of 2026-11-21 has them.
-	feedPath  = "/graphql/query"
-	feedQuery = "PolarisFeedRootPaginationCachedQuery_subscribe"
-	feedDocID = "29614052288226084"
-	feedRoot  = "xdt_api__v1__feed__timeline__connection"
+	// feedPath is where the web client sends its feed query (feed_query.go
+	// has which), on www.instagram.com, and feedRoot the field it answers
+	// in.
+	feedPath = "/graphql/query"
+	feedRoot = "xdt_api__v1__feed__timeline__connection"
 	// feedFirst is how many rows the website asks for a page.
 	feedFirst = 12
 	// feedGap is the least time between two feed requests. A key held down
@@ -82,11 +79,17 @@ var (
 		"Instagram wants this session's page loaded again; try again in a few minutes.")
 )
 
-// feedState is where the feed got to. It has its own lock, held for a
-// whole load (so loads are one at a time), apart from b.mu: a load waits
-// on Instagram, and b.mu is held while events are written.
+// feedState is where the feed got to. It has its own lock, held while
+// Instagram is asked something (so requests are one at a time), apart from
+// b.mu: a load waits on Instagram, and b.mu is held while events are
+// written. Only reading the website's code lets go of it meanwhile
+// (unlocked), so a post's comments needn't wait for that.
 type feedState struct {
 	mu sync.Mutex
+	// loads has the feed's load under way, so there's one at a time even
+	// while mu is let go of: cursor, query, trial and look are its own. It's
+	// taken before mu.
+	loads chan struct{}
 	// epoch is the login the cursor belongs to: another login starts over.
 	epoch   int
 	cursor  string // end_cursor of the last page; "" before the first
@@ -97,6 +100,16 @@ type feedState struct {
 	// reloadFailed is when loading the page again for fresh tokens last
 	// failed: not tried again within reloadEvery.
 	reloadFailed time.Time
+	// query is how the feed is asked for (nil: not read from the session's
+	// folder yet), and trial what the website's code says instead: it's
+	// asked with where query fails, and takes its place, here and in the
+	// folder, once it has brought a page that reads.
+	query, trial *feedDef
+	// look is a reading of the website's code not finished yet, and
+	// lookAfter when another may start, with the home page (relearnFeed).
+	look      *feedLook
+	lookAfter time.Time
+	lookFor   time.Duration // how long one load reads (0: feedLookTimeout)
 	// posts are the ids given, by Instagram's media id, so a post seen
 	// again keeps its id; next is the last id given, never reused in the
 	// run, even after another login.
@@ -125,6 +138,7 @@ func (f *feedState) sync(epoch int) {
 		return
 	}
 	f.epoch, f.cursor, f.started, f.more, f.reloadFailed = epoch, "", false, false, time.Time{}
+	f.query, f.trial, f.look, f.lookAfter = nil, nil, nil, time.Time{}
 	f.posts = map[string]int64{}
 	f.media = map[int64]postRef{}
 	f.comments = map[string]int64{}
@@ -138,7 +152,7 @@ var _ backend.Feeder = (*Instagram)(nil)
 // LoadFeed is the next page of the home feed. limit is only a hint:
 // Instagram's pages are their own size, and a page isn't cut, since the
 // cursor has moved past it.
-func (b *Instagram) LoadFeed(ctx context.Context, _ int, fresh bool, box backend.Box, _ backend.FeedKind) ([]proto.Post, bool, error) {
+func (b *Instagram) LoadFeed(ctx context.Context, _ int, fresh bool, box backend.Box, _ backend.FeedKind) (_ []proto.Post, _ bool, failed error) {
 	conn, err := b.waitReady(ctx)
 	if err != nil {
 		return nil, false, err
@@ -146,10 +160,34 @@ func (b *Instagram) LoadFeed(ctx context.Context, _ int, fresh bool, box backend
 	b.mu.Lock()
 	epoch := b.epoch
 	b.mu.Unlock()
+	// Reading the website's code can take two minutes: a logout ends it.
+	asked := ctx
+	ctx, cancel := conn.bound(ctx)
+	defer cancel()
+	defer func() { failed = conn.why(asked, failed) }()
 	f := &b.feed
+	select {
+	case f.loads <- struct{}{}:
+	default:
+		// The one before is reading the website's code, as only then does the
+		// line go on past it: what waits behind this one needn't either.
+		backend.GiveWay(ctx)
+		select {
+		case f.loads <- struct{}{}:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+	defer func() { <-f.loads }()
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := conn.over(ctx); err != nil {
+		return nil, false, err
+	}
 	f.sync(epoch)
+	if f.query == nil {
+		f.query = b.savedFeedDef()
+	}
 	if fresh {
 		f.cursor, f.started = "", false
 	}
@@ -158,18 +196,59 @@ func (b *Instagram) LoadFeed(ctx context.Context, _ int, fresh bool, box backend
 	}
 	posts := []proto.Post{}
 	given := map[int64]bool{}
-	for range feedTries {
+	// Every load asks with f.query first, and with the one on trial only
+	// where that fails: the trouble that had the website's code read may have
+	// been Instagram's, and pass. One on trial that fails leaves the feed
+	// where it was.
+	using := f.query
+	cursor, started, more := f.cursor, f.started, f.more
+	defer func() {
+		// Not into another login's feed, synced while the lock was let go.
+		if failed != nil && using != f.query && f.epoch == epoch {
+			f.cursor, f.started, f.more = cursor, started, more
+		}
+	}()
+	unread := 0 // posts and rows that came and couldn't be read
+	for tries := 0; tries < feedTries; tries++ {
 		if err := f.wait(ctx); err != nil {
 			return nil, false, err
 		}
-		body, info, err := b.askFeed(ctx, conn, f)
+		body, info, err := b.askFeed(ctx, conn, f, using)
+		if using == f.query && feedQueryStale(body, info, err) && ctx.Err() == nil {
+			if f.trial == nil && f.mayLook() {
+				hlog.Warn("instagram: feed query may have changed", unreadableAttrs(body, info, feedPath, err)...)
+				if err := b.relearnFeed(ctx, conn, f); err != nil {
+					return nil, false, err
+				}
+			}
+			if f.trial != nil {
+				if err := f.wait(ctx); err != nil {
+					return nil, false, err
+				}
+				// Judged by its own pages, and as many as any.
+				using, tries, unread = f.trial, 0, 0
+				body, info, err = b.askFeed(ctx, conn, f, using)
+			}
+		}
+		if using != f.query && feedQueryStale(body, info, err) && ctx.Err() == nil {
+			// Refused, when the answer is whole or names an error. A status
+			// alone may pass: it's asked with again, until the website's code
+			// may be read again.
+			_, named := errorCode(body)
+			if err == nil || named || time.Now().After(f.lookAfter) {
+				hlog.Warn("instagram: feed refused", unreadableAttrs(body, info, feedPath, err)...)
+				f.trial = nil
+				return nil, false, errFeedChanged
+			}
+		}
 		if err == nil {
 			err = refused(body, errFeed)
 		}
 		if err != nil {
-			// An error status with a body: Meta's codes and where it was
-			// sent say more than the status, and the log says what came.
-			if errors.Is(err, httpclient.ErrUnexpectedError) && len(body) > 0 && ctx.Err() == nil {
+			// An error status: Meta's codes and where it was sent say more
+			// than the status, and the log says what came, an empty body
+			// too.
+			if errors.Is(err, httpclient.ErrUnexpectedError) && ctx.Err() == nil {
 				hlog.Warn("instagram: feed refused", unreadableAttrs(body, info, feedPath, err)...)
 				if e := answerError(body, info); e != errFeedAnswer {
 					return nil, false, e
@@ -196,25 +275,39 @@ func (b *Instagram) LoadFeed(ctx context.Context, _ int, fresh bool, box backend
 			}
 		}
 		st.log()
+		bad := st.unreadable + st.noMedia + st.noCode + page.strange()
+		unread += bad
+		// A page of ads, or of rows known to hold no post, works as well as
+		// one with posts, as long as nothing on it is of a shape not known.
+		if using != f.query && (len(posts) > 0 || bad == 0 && page.known() > 0) {
+			f.query, f.trial = using, nil
+			b.keepFeedDef(f)
+		}
 		if len(posts) > 0 || !f.more {
 			break
 		}
 	}
+	// It answers, in a way that can't be read, or with nothing at all. A
+	// feed that's over says nothing about the query: it stays on trial.
+	if using != f.query && (unread > 0 || f.more) {
+		f.trial = nil
+		return nil, false, errFeedChanged
+	}
 	return posts, f.more, nil
 }
 
-// askFeed sends one feed request (feedGap has passed), and once more when
-// Instagram says the page's tokens are out of date and instameow loads its
-// page again, as it does for its own requests: not when it did so lately
+// askFeed sends one feed request as q asks (feedGap has passed), and once
+// more when Instagram says the page's tokens are out of date and instameow
+// loads its page again, as it does for its own requests: not when it did so lately
 // (it won't within 15 minutes, and the tokens would be the same), nor
 // within reloadEvery of a reload that failed, so one that keeps failing
 // doesn't load a whole page with every feed page. A reload that says the
 // session can't go on says so. The reload isn't called off with the load,
 // as instameow's own isn't; comments and a linked post wait for it, since
 // f.mu is held.
-func (b *Instagram) askFeed(ctx context.Context, conn *connection, f *feedState) ([]byte, answerInfo, error) {
+func (b *Instagram) askFeed(ctx context.Context, conn *connection, f *feedState, q *feedDef) ([]byte, answerInfo, error) {
 	send := func() ([]byte, answerInfo, error) {
-		body, info, err := conn.cli.FeedTimeline(withQuietLog(ctx), feedVariables(conn.cookies.Get(mcookies.IGCookieDeviceID), f.cursor))
+		body, info, err := conn.cli.FeedTimeline(withQuietLog(ctx), q.Doc, q.variables(conn.cookies.Get(mcookies.IGCookieDeviceID), f.cursor))
 		f.last = time.Now()
 		return body, info, err
 	}
@@ -233,8 +326,9 @@ func (b *Instagram) askFeed(ctx context.Context, conn *connection, f *feedState)
 	if !f.reloadFailed.IsZero() && time.Since(f.reloadFailed) < reloadEvery {
 		return body, info, err
 	}
-	// Not called off with the load, but not waited for past reloadTimeout.
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(withQuietLog(ctx)), reloadTimeout)
+	// Not called off with the load (only with the login), but not waited for
+	// past reloadTimeout.
+	rctx, cancel := context.WithTimeout(withQuietLog(conn.login), reloadTimeout)
 	did, rerr := conn.cli.ReloadIndex(rctx)
 	cancel()
 	if rerr != nil {
@@ -269,6 +363,8 @@ func answerError(body []byte, a answerInfo) error {
 		return errSessionEnded
 	case int64(types.ErrPleaseReloadPage.ErrorCode):
 		return errFeedStale
+	case codeRateLimited:
+		return errRateLimited
 	}
 	for _, why := range errorTexts(body) {
 		if e := refusal(feedAnswer{Message: why}); e != nil {
@@ -283,7 +379,24 @@ func answerError(body []byte, a answerInfo) error {
 	case "suspended":
 		return errSuspended
 	}
+	if e := pageTrouble(body); e != nil {
+		return e
+	}
 	return errFeedAnswer
+}
+
+// unlocked runs do, something long that isn't a request of the feed's, with
+// f.mu let go of, so comments and a linked post load meanwhile. It reports
+// whether the login is still the one it was: another's state isn't this
+// load's to go on with. f.mu is held.
+func (f *feedState) unlocked(do func()) bool {
+	epoch := f.epoch
+	func() {
+		f.mu.Unlock()
+		defer f.mu.Lock()
+		do()
+	}()
+	return f.epoch == epoch
 }
 
 // wait holds a request back until feedGap has passed since the last one;
@@ -310,50 +423,9 @@ func (f *feedState) wait(ctx context.Context) error {
 	}
 }
 
-// feedVariables are the feed query's variables, as the web client sends
-// them, less what reports views: deviceID is the session's ig_did cookie
-// (left out when it has none), cursor the last page's end_cursor (none,
-// null, for the first page). The relay flags are the website's values;
-// they pick which fields the answer has, not what's reported.
-func feedVariables(deviceID, cursor string) []byte {
-	type data struct {
-		DeviceID         string `json:"device_id,omitempty"`
-		AdsDoubleRequest string `json:"is_async_ads_double_request"`
-		AdsInHeadload    string `json:"is_async_ads_in_headload_enabled"`
-		AdsRTI           string `json:"is_async_ads_rti"`
-		RTIBackend       string `json:"rti_delivery_backend"`
-	}
-	v := struct {
-		After          *string `json:"after"`
-		Before         *string `json:"before"`
-		Data           data    `json:"data"`
-		First          int     `json:"first"`
-		Last           *int    `json:"last"`
-		Variant        string  `json:"variant"`
-		ShortDrama     bool    `json:"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider"`
-		ProductTags    bool    `json:"__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider"`
-		MultiCaption   bool    `json:"__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider"`
-		ThreadsStyle   bool    `json:"__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider"`
-		RecoDebug      bool    `json:"__relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider"`
-		AdDebug        bool    `json:"__relay_internal__pv__PolarisAdDebugToolEnabledrelayprovider"`
-		SuggestedCards bool    `json:"__relay_internal__pv__PolarisSuggestedUserFeedUnitCardsEnabledrelayprovider"`
-	}{
-		Data:           data{DeviceID: deviceID, AdsDoubleRequest: "0", AdsInHeadload: "0", AdsRTI: "0", RTIBackend: "0"},
-		First:          feedFirst,
-		Variant:        "home",
-		ShortDrama:     true,
-		MultiCaption:   true,
-		SuggestedCards: true,
-	}
-	if cursor != "" {
-		v.After = &cursor
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		panic(err) // only strings, numbers and booleans
-	}
-	return b
-}
+// codeRateLimited is GraphQL's "rate limit exceeded", on Instagram's and
+// Threads' site.
+const codeRateLimited = 1675004
 
 // feedAnswer is how Instagram says no: {"status":"fail","message":…}.
 type feedAnswer struct {
@@ -401,7 +473,7 @@ func refusal(a feedAnswer) *proto.Error {
 // that's no failure, and the log is for those.
 func warnFailed(ctx context.Context, what string, err error) {
 	if ctx.Err() == nil {
-		hlog.Warn(what, hlog.Kind(err))
+		hlog.Warn(what, hlog.Kind(err), hlog.Str("why", failureClass(err)))
 	}
 }
 
@@ -719,6 +791,30 @@ func parseFeed(body []byte) (feedPage, error) {
 		}
 	}
 	return page, nil
+}
+
+// known is how many of the page's rows are of a kind known to hold no post
+// to show: ads, people to follow, the end mark.
+func (p *feedPage) known() int {
+	n := p.ads
+	for _, k := range postless {
+		if c := p.rows[k]; c != nil {
+			n += c.rows
+		}
+	}
+	return n
+}
+
+// strange is how many rows are of a kind not known and held no post that
+// was found: they may hold one where this helper doesn't look.
+func (p *feedPage) strange() int {
+	n := 0
+	for k, c := range p.rows {
+		if !slices.Contains(postless, k) {
+			n += c.rows - c.withPosts
+		}
+	}
+	return n
 }
 
 // feedRow is a row's fields that hold something (holds): a node names

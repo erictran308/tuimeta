@@ -60,7 +60,7 @@ var _ backend.Commenter = (*Instagram)(nil)
 // repliesOf's replies, oldest first; more goes on from the last page given,
 // else it's the first page again. Instagram's comments have no media here
 // yet, so the box isn't needed.
-func (b *Instagram) LoadComments(ctx context.Context, postID, repliesOf int64, more bool, _ backend.Box) ([]proto.Comment, bool, error) {
+func (b *Instagram) LoadComments(ctx context.Context, postID, repliesOf int64, more bool, _ backend.Box) (_ []proto.Comment, _ bool, failed error) {
 	conn, err := b.waitReady(ctx)
 	if err != nil {
 		return nil, false, err
@@ -68,9 +68,16 @@ func (b *Instagram) LoadComments(ctx context.Context, postID, repliesOf int64, m
 	b.mu.Lock()
 	epoch := b.epoch
 	b.mu.Unlock()
+	asked := ctx
+	ctx, cancel := conn.bound(ctx)
+	defer cancel()
+	defer func() { failed = conn.why(asked, failed) }()
 	f := &b.feed
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := conn.over(ctx); err != nil {
+		return nil, false, err // called off, or logged out of, while it waited
+	}
 	f.sync(epoch)
 	post, ok := f.media[postID]
 	if !ok {

@@ -22,6 +22,8 @@ type feeder struct {
 	loads  chan struct{}
 	chats  chan struct{}
 	inLoad chan struct{}
+	// givesWay is whether a load lets the line's next one go first.
+	givesWay bool
 
 	mu      sync.Mutex
 	asked   []int
@@ -46,6 +48,9 @@ func (f *feeder) LoadFeed(ctx context.Context, limit int, fresh bool, box backen
 		f.running--
 		f.mu.Unlock()
 	}()
+	if f.givesWay {
+		backend.GiveWay(ctx)
+	}
 	if f.loads != nil {
 		select {
 		case <-f.loads:
@@ -494,6 +499,22 @@ func TestALinkOpenedCallsOffTheOneBeforeItAndWaitsItsTurnBehindTheFeed(t *testin
 	}
 	if got := posted(); got != "A ,B ,D " {
 		t.Errorf("asked %q", got)
+	}
+}
+
+func TestALinkedPostPassesAFeedLoadThatGivesWay(t *testing.T) {
+	h, cm := withCommenter(t, func(c *commenter) {
+		c.loads = make(chan struct{})
+		c.givesWay = true
+	})
+	feed := h.c.Request("load_feed", map[string]any{"network": "instagram", "limit": 3})
+	post := h.c.Request("load_post", map[string]any{"network": "instagram", "code": "A"})
+	if r := h.c.Response(post); r.Error != nil {
+		t.Fatalf("got %s", r.Raw)
+	}
+	cm.loads <- struct{}{}
+	if r := h.c.Response(feed); r.Error != nil {
+		t.Fatalf("got %s", r.Raw)
 	}
 }
 

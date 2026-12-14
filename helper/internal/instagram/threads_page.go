@@ -28,10 +28,12 @@ type threadsPage struct {
 	// actor is the account's id as the website's requests name it (av);
 	// viewerID its Instagram user id; username its name on Threads.
 	actor, viewerID, username string
-	// gkx, qex and config are the gates, experiments and settings the page
-	// shipped, which the queries' feature flags read (threadsProviders).
+	// gkx, qex, knobs and config are the gates, experiments, knobs and
+	// settings the page shipped, which the queries' feature flags read
+	// (flagExpr). Each kind has numbers of its own.
 	gkx    map[string]bool
 	qex    map[string]json.RawMessage
+	knobs  map[string]json.RawMessage
 	config map[string]json.RawMessage
 	// bundles are the page's JavaScript, in the order the page names it.
 	bundles []string
@@ -56,6 +58,7 @@ var (
 	pageViewer   = regexp.MustCompile(`"viewer":\{"fbid":`)
 	pageGate     = regexp.MustCompile(`"(\d+)":\{"result":(true|false),"hash":`)
 	pageExp      = regexp.MustCompile(`"(\d+)":\{"r":(true|false|null|-?\d+(?:\.\d+)?|"[^"\\]{0,200}")`)
+	pageKnobs    = regexp.MustCompile(`"justknobxData":\{(?:"\d+":\{[^{}]*\},?)*\}`)
 	pageConfig   = regexp.MustCompile(`"(\d+)":\{"value":(true|false|null|-?\d+(?:\.\d+)?|"[^"\\]{0,200}")\}`)
 	pageBundle   = regexp.MustCompile(`https:(?:\\/\\/|//)static\.cdninstagram\.com(?:\\/|/)rsrc\.php(?:\\/|/)[A-Za-z0-9_\\/,.+-]{1,300}?\.js`)
 	pageNonce    = regexp.MustCompile(`"nonce":"([A-Za-z0-9_-]{1,64})"`)
@@ -100,7 +103,8 @@ func parseThreadsPage(html string) (p threadsPage, ok bool) {
 		hsi: first(pageHSI), haste: first(pageHaste), cometReq: first(pageComet), ccg: first(pageCCG),
 		crn: first(pageCRN), dpr: first(pageDPR), nonce: bootloaderNonce(html),
 		actor: first(pageActor),
-		gkx:   map[string]bool{}, qex: map[string]json.RawMessage{}, config: map[string]json.RawMessage{},
+		gkx:   map[string]bool{}, qex: map[string]json.RawMessage{}, knobs: map[string]json.RawMessage{},
+		config: map[string]json.RawMessage{},
 	}
 	if p.actor == "" || p.actor == "0" {
 		p.actor = first(pageNonFB)
@@ -123,11 +127,22 @@ func parseThreadsPage(html string) (p threadsPage, ok bool) {
 			p.gkx[m[1]] = m[2] == "true"
 		}
 	}
-	for _, m := range pageExp.FindAllStringSubmatch(html, -1) {
-		if _, seen := p.qex[m[1]]; !seen {
-			p.qex[m[1]] = json.RawMessage(m[2])
+	// Knobs are written as experiments are, with numbers experiments have
+	// too: they're told apart by the list they're in.
+	keep := func(in map[string]json.RawMessage, from string) {
+		for _, m := range pageExp.FindAllStringSubmatch(from, -1) {
+			if _, seen := in[m[1]]; !seen {
+				in[m[1]] = json.RawMessage(m[2])
+			}
 		}
 	}
+	at := 0
+	for _, loc := range pageKnobs.FindAllStringIndex(html, -1) {
+		keep(p.qex, html[at:loc[0]])
+		keep(p.knobs, html[loc[0]:loc[1]])
+		at = loc[1]
+	}
+	keep(p.qex, html[at:])
 	for _, m := range pageConfig.FindAllStringSubmatch(html, -1) {
 		if _, seen := p.config[m[1]]; !seen {
 			p.config[m[1]] = json.RawMessage(m[2])

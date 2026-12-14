@@ -4,10 +4,10 @@ package messenger
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -29,6 +29,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
+	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory/opaque"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 
@@ -46,6 +47,7 @@ type fakeBackup struct {
 	none    bool   // the account has no PIN backup
 	pin     string // the PIN that opens it
 	tries   int    // wrong PINs it still allows
+	mute    bool   // it doesn't say how many
 	refuse  bool   // adding the device is refused
 	asked   int    // GetBackup calls
 	enrolls int
@@ -117,6 +119,9 @@ func (f *fakeBackup) Enroll(ctx context.Context, b *securehistory.Backup, self i
 	}
 	if string(pin) != f.pin {
 		f.tries--
+		if f.mute {
+			return nil, &securehistory.RecoveryError{Code: opaque.ErrInvalidPIN.Error()}
+		}
 		left := f.tries
 		return nil, &securehistory.RecoveryError{Code: "wrong", AttemptsRemaining: &left}
 	}
@@ -286,6 +291,25 @@ func TestAWrongPINSaysHowManyTriesAreLeftAndOpensNothing(t *testing.T) {
 	h.m.mu.Unlock()
 	if open {
 		t.Error("a wrong PIN opened the backup")
+	}
+}
+
+func TestAWrongPINIsCalledOneThoughMessengerDoesntCountTheTries(t *testing.T) {
+	h := newHarness(t)
+	f := h.withBackup()
+	h.m.checkBackup(h.gen())
+	if err := h.m.RestoreHistory(context.Background(), []byte("000000")); !hasCode(err, proto.WrongPIN) {
+		t.Fatalf("got %v", err)
+	}
+	h.rec.reset()
+	f.mute = true
+	if err := h.m.RestoreHistory(context.Background(), []byte("000000")); !hasCode(err, proto.WrongPIN) {
+		t.Fatalf("uncounted: %v", err)
+	}
+	// The 4 it said before is no longer so.
+	evs := h.backupEvents()
+	if len(evs) != 1 || evs[0].State != proto.HistoryLocked || evs[0].AttemptsLeft != nil {
+		t.Errorf("events %+v", evs)
 	}
 }
 
@@ -689,15 +713,94 @@ func backupRevoke(t *testing.T, chat, sender waTypes.JID, id string, min int, ta
 	}}
 }
 
+func TestAMessageWithSomethingThatDidntDecryptIsLeftOut(t *testing.T) {
+	stanza := func(id string, filed ...string) string {
+		data, err := gproto.Marshal(backupMsg(t, jid(aliceID), jid(aliceID), id, -50, waText("words of "+id)).Message.Message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf(`{"otid":%q,"protobuf_stanzas":{"top_level_protobuf_unencrypted":{"unencrypted_protobuf":%q,"protobuf_timestamp_ms":"%d"},%s}}`,
+			id, base64.StdEncoding.EncodeToString(data), ms(-50), strings.Join(filed, ","))
+	}
+	page := func(msgs ...string) *securehistory.MessageRange {
+		var r securehistory.MessageRange
+		if err := json.Unmarshal([]byte(`{"encrypted_messages":[`+strings.Join(msgs, ",")+`]}`), &r); err != nil {
+			t.Fatal(err)
+		}
+		return &r
+	}
+	ids := func(list []*securehistory.DecryptedMessage) string {
+		var out []string
+		for _, dm := range list {
+			out = append(out, dm.ID)
+		}
+		return strings.Join(out, " ")
+	}
+
+	// The library itself, with a device that has none of the keys.
+	self, err := strconv.ParseInt(jid(selfID).User, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := &securehistory.Device{}
+	r := page(
+		stanza("PLAIN", `"supplemental_protobufs":[]`),
+		stanza("OLD", `"supplemental_protobufs":[{"epoch_id":"9","supplemental_key":"k","supplemental_otid":"s"}]`),
+		stanza("MINOS", `"supplemental_protobufs_v2":[{"mek_fbid":"9","supplemental_key":"k","supplemental_otid":"s"}]`),
+		stanza("NULL", `"supplemental_protobufs":[null]`),
+	)
+	decrypt := func(r *securehistory.MessageRange) []*securehistory.DecryptedMessage {
+		return r.Decrypt(context.Background(), dev, jid(aliceID).User, self, false)
+	}
+	if got := ids(decrypt(r)); got != "PLAIN OLD MINOS NULL" {
+		t.Fatalf("the library gives %s: is wholeMessages still needed?", got)
+	}
+	if list, partial := wholeMessages(r, decrypt); ids(list) != "PLAIN" || partial != 3 {
+		t.Errorf("kept %s, %d partial", ids(list), partial)
+	}
+
+	// What decrypts is kept with the message, two under one key too.
+	r = page(
+		stanza("ALL", `"supplemental_protobufs":[{"supplemental_key":"a"}],"supplemental_protobufs_v2":[{"supplemental_key":"b"}]`),
+		stanza("TWICE", `"supplemental_protobufs":[{"supplemental_key":"a"},{"supplemental_key":"a"}]`),
+		stanza("ONE", `"supplemental_protobufs":[{"supplemental_key":"a"},{"supplemental_key":"bad"}]`),
+		stanza("GONE", `"supplemental_protobufs":[]`),
+	)
+	fake := func(r *securehistory.MessageRange) (out []*securehistory.DecryptedMessage) {
+		for _, am := range r.Messages {
+			if am.ID == "GONE" {
+				continue
+			}
+			dm := &securehistory.DecryptedMessage{ID: am.ID, Supplementals: map[string]*securehistory.DecryptedProtobuf{}}
+			for _, s := range am.Protobufs.Supplementals {
+				if s.SupplementalKey != "bad" {
+					dm.Supplementals[s.SupplementalKey] = &securehistory.DecryptedProtobuf{}
+				}
+			}
+			for _, s := range am.Protobufs.MinosSupplementals {
+				dm.Supplementals[s.SupplementalKey] = &securehistory.DecryptedProtobuf{}
+			}
+			out = append(out, dm)
+		}
+		return out
+	}
+	if list, partial := wholeMessages(r, fake); ids(list) != "ALL TWICE" || partial != 1 || len(list[0].Supplementals) != 2 {
+		t.Errorf("kept %s, %d partial", ids(list), partial)
+	}
+}
+
 func TestAMessageItsSenderUnsentStaysGoneInTheBackup(t *testing.T) {
 	h, f, id := restored(t)
 	thread := jid(aliceID).User
 	gone := backupMsg(t, jid(aliceID), jid(aliceID), "U1", -50, waText("taken back"))
 	gone.Supplementals = map[string]*securehistory.DecryptedProtobuf{"u": backupRevoke(t, jid(aliceID), jid(aliceID), "UX", -49, "U1", false)}
+	// An unsend that names no message is of the one it's filed with.
+	unnamed := backupMsg(t, jid(aliceID), jid(aliceID), "U3", -46, waText("taken back too"))
+	unnamed.Supplementals = map[string]*securehistory.DecryptedProtobuf{"u": backupRevoke(t, jid(aliceID), jid(aliceID), "UZ", -45, "", false)}
 	// Someone else can't unsend it: this one stays.
 	stays := backupMsg(t, jid(aliceID), jid(aliceID), "U2", -48, waText("still here"))
 	stays.Supplementals = map[string]*securehistory.DecryptedProtobuf{"u": backupRevoke(t, jid(aliceID), jid(selfID), "UY", -47, "U2", false)}
-	f.threads[thread] = []*securehistory.DecryptedMessage{gone, stays}
+	f.threads[thread] = []*securehistory.DecryptedMessage{gone, unnamed, stays}
 	page, err := h.m.History(context.Background(), backend.ChatRef{ID: id}, history.Query{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
@@ -706,7 +809,7 @@ func TestAMessageItsSenderUnsentStaysGoneInTheBackup(t *testing.T) {
 	for _, m := range page.Messages {
 		texts = append(texts, m.Text)
 	}
-	if slices.Contains(texts, "taken back") || !slices.Contains(texts, "still here") {
+	if slices.Contains(texts, "taken back") || slices.Contains(texts, "taken back too") || !slices.Contains(texts, "still here") {
 		t.Errorf("messages %q", texts)
 	}
 }
@@ -1850,21 +1953,34 @@ func TestAReactionToABackupMessageIsShownButNotKept(t *testing.T) {
 	}
 }
 
-func TestTheBackupsErrorsAreTheWordsLookedFor(t *testing.T) {
-	// securehistory says these only in words (historyConn.Page): a new
-	// version that says them otherwise must fail here, not go unnoticed.
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "go.mau.fi/mautrix-meta").Output()
-	if err != nil {
-		t.Skipf("can't find mautrix-meta's source: %v", err)
-	}
-	src, err := os.ReadFile(filepath.Join(strings.TrimSpace(string(out)), "pkg", "messagix", "securehistory", "history.go"))
-	if err != nil {
-		t.Skipf("can't read securehistory: %v", err)
-	}
-	for _, words := range []string{"archive is no longer available", "archive response belongs to a different backup", "archive thread was not found"} {
-		if !strings.Contains(string(src), `"`+words+`"`) {
-			t.Errorf("securehistory no longer says %q: historyConn.Page won't tell that error", words)
+func TestOnlyTheServersWordClosesTheBackup(t *testing.T) {
+	other := errors.New("device isn't enrolled in the archive")
+	for _, tc := range []struct{ err, want error }{
+		{securehistory.ErrArchiveDeleted, errBackupGone},
+		{securehistory.ErrArchiveBackupMismatch, errBackupGone},
+		{fmt.Errorf("wrapped: %w", securehistory.ErrArchiveDeleted), errBackupGone},
+		{securehistory.ErrArchiveThreadNotFound, errBackupNoThread},
+		{securehistory.ErrArchiveRangeRejected, securehistory.ErrArchiveRangeRejected},
+		{other, other},
+	} {
+		if got := pageError(tc.err); !errors.Is(got, tc.want) || errors.Is(got, errBackupGone) != (tc.want == errBackupGone) {
+			t.Errorf("%v: %v, want %v", tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestThePINHandedOverIsTheOneCleared(t *testing.T) {
+	pin := []byte("123456")
+	s := viewed(pin)
+	if s != "123456" {
+		t.Fatalf("handed over %d characters that aren't the PIN", len(s))
+	}
+	clear(pin)
+	if s != "\x00\x00\x00\x00\x00\x00" {
+		t.Error("the PIN went on in a copy of its own")
+	}
+	if viewed(nil) != "" {
+		t.Error("no PIN isn't an empty one")
 	}
 }
 

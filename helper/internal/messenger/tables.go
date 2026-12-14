@@ -99,8 +99,7 @@ func (m *Messenger) applyTable(tbl *table.LSTable, src tableSource) {
 			return
 		}
 		if c := m.lookupChat(key); c != nil {
-			m.forgetKept(c)
-			m.removeChat(c)
+			m.leave(c)
 		}
 	}
 	for _, d := range tbl.LSDeleteThread {
@@ -221,7 +220,17 @@ func (m *Messenger) applyTable(tbl *table.LSTable, src tableSource) {
 		m.applyRow(func() { m.applyInsert(wm, src) })
 	}
 	for _, r := range tbl.LSUpdateExistingMessageRange {
-		m.wake(r.ThreadKey)
+		// Word that there's nothing more on one side of a message: an empty
+		// answer to a request that goes back from that one, as mautrix-meta's
+		// connector takes it. Others are about pages not asked for.
+		c := m.lookupChat(r.ThreadKey)
+		if c == nil || c.asking == nil || c.asking.netID != "" && c.asking.ms != r.TimestampMS {
+			continue
+		}
+		if h := c.asking.hole; h != nil {
+			c.fill(h, &table.UpsertMessages{})
+		}
+		c.answered()
 	}
 
 	for _, e := range tbl.LSEditMessage {
@@ -291,8 +300,9 @@ func (m *Messenger) thread(t threadInfo) *chat {
 		receiptsOff = flagOn(tt.ReadReceiptsDisabledV2)
 	case *table.LSUpdateOrInsertThread:
 		activity, read = tt.LastActivityTimestampMs, tt.LastReadWatermarkTimestampMs
-		// Loosely typed since mautrix-meta v26.11: compared with 0, a row
-		// that leaves it out (nil) would say the chat can't be answered.
+		// mautrix-meta has had this as a number, as anything at all and now
+		// as words: reasonGiven takes each, and a row that leaves it out
+		// never says the chat can't be answered.
 		cantReply = tt.DisableComposerInput || reasonGiven(tt.CannotReplyReason)
 		receiptsOff = tt.IsReadReceiptsDisabled || tt.ReadReceiptsDisabledV2 != 0
 	}
@@ -514,16 +524,18 @@ func (c *chat) olderFB() bool {
 }
 
 // applyHistory adds a page of a thread's history; m.mu is held. Messages
-// newer than any known (a gap filled after a reconnect) are reported as
-// new; older ones only join the history.
+// newer than any known (a gap filled after a reconnect), or past the oldest
+// tuimeta was given (a hole's, missed.go), are reported as new; older ones
+// only join the history.
 func (m *Messenger) applyHistory(u *table.UpsertMessages) {
 	key := u.GetThreadKey()
-	if key == 0 {
+	if key == 0 || m.left[key] && m.lookupChat(key) == nil {
 		return
 	}
 	c := m.chatByKey(key)
 	newest, hasNewest := c.log.Newest()
 	slices.SortStableFunc(u.Messages, func(a, b *table.WrappedMessage) int { return cmp.Compare(a.TimestampMs, b.TimestampMs) })
+	missing, answer := m.ranged(c, u)
 	for _, wm := range u.Messages {
 		m.applyRow(func() {
 			if wm.IsUnsent {
@@ -531,7 +543,8 @@ func (m *Messenger) applyHistory(u *table.UpsertMessages) {
 				return
 			}
 			msg := m.convertFB(c, wm)
-			if m.sent[c.id] && hasNewest && positionOf(msg.ms) > newest.ID && c.msgs[msg.netID] == nil {
+			at := positionOf(msg.ms)
+			if c.msgs[msg.netID] == nil && (m.sent[c.id] && hasNewest && at > newest.ID || c.given != 0 && at > c.given) {
 				m.arrived(c, msg, wm.OfflineThreadingId)
 				return
 			}
@@ -539,13 +552,15 @@ func (m *Messenger) applyHistory(u *table.UpsertMessages) {
 			c.activity = max(c.activity, msg.ms)
 		})
 	}
-	if u.Range != nil {
-		c.fbHistory = u.Range.HasMoreBefore
-	}
 	c.refreshComplete()
 	m.recount(c)
 	m.touch(c)
-	m.wake(key)
+	if answer {
+		c.answered()
+	}
+	if missing {
+		m.fillHoles()
+	}
 }
 
 // applyRow applies one message row; m.mu is held. A row whose data trips a
@@ -655,15 +670,4 @@ func (m *Messenger) theyRead(threadKey, who, ms int64) {
 	if after := c.theirReadUpTo(); after > before {
 		m.d.Events.Read(c.id, 0, positionOf(after), nil)
 	}
-}
-
-// wake lets history requests waiting on a thread look again; m.mu is held.
-func (m *Messenger) wake(key int64) {
-	if c := m.lookupChat(key); c != nil {
-		key = c.key
-	}
-	for _, ch := range m.waiters[key] {
-		close(ch)
-	}
-	delete(m.waiters, key)
 }

@@ -64,7 +64,9 @@ func Int(key string, v int64) Attr { return Attr{key, fmt.Sprint(v)} }
 // Kind names what kind of error err is, without its text.
 func Kind(err error) Attr { return Attr{"err", ErrKind(err)} }
 
-// ErrKind is err's code when it has one, else the Go types it's made of.
+// ErrKind is err's code when it has one, else the Go types it's made of. Of
+// an error wrapping several, the last is followed: the cause, after what it
+// was the cause of ("%w: %w").
 func ErrKind(err error) string {
 	if err == nil {
 		return "none"
@@ -84,10 +86,21 @@ func ErrKind(err error) string {
 		return "permission"
 	}
 	var kinds []string
-	for e := err; e != nil && len(kinds) < 4; e = errors.Unwrap(e) {
+	for e := err; e != nil && len(kinds) < 4; e = cause(e) {
 		kinds = append(kinds, fmt.Sprintf("%T", e))
 	}
 	return strings.Join(kinds, "<")
+}
+
+// cause is the error err wraps, the last of several.
+func cause(err error) error {
+	if several, ok := err.(interface{ Unwrap() []error }); ok {
+		if errs := several.Unwrap(); len(errs) > 0 {
+			return errs[len(errs)-1]
+		}
+		return nil
+	}
+	return errors.Unwrap(err)
 }
 
 func Info(msg string, attrs ...Attr)  { write("INFO", msg, attrs) }

@@ -152,6 +152,7 @@ type fakeAPI struct {
 	viewer        *types.PolarisViewer
 	inbox         *slidetypes.Mailbox
 	loadErr       error
+	loads         func(n int) error // what the nth LoadIndex fails with, when set
 	authenticated bool
 	fbid          int64
 	onConnect     []slidetypes.ClientEvent
@@ -170,6 +171,11 @@ type fakeAPI struct {
 	// with it.
 	feed     func(after string) ([]byte, error)
 	feedInfo answerInfo
+	// feedByDoc answers FeedTimeline instead of feed, when set: by the
+	// document asked with too.
+	feedByDoc func(doc, after string) ([]byte, answerInfo, error)
+	// home answers HomePage; none: a test that didn't expect it fails.
+	home func(ctx context.Context) (string, answerInfo, error)
 	// reload answers ReloadIndex (nil: it didn't reload).
 	reload func(ctx context.Context) (bool, error)
 	// comments answers Comments: the body for the path and query.
@@ -240,6 +246,11 @@ func (f *fakeAPI) LoadIndex(ctx context.Context) (*types.PolarisViewer, *slidety
 	f.record("LoadIndex", nil)
 	if f.loadErr != nil {
 		return nil, nil, f.loadErr
+	}
+	if f.loads != nil {
+		if err := f.loads(f.count("LoadIndex")); err != nil {
+			return nil, nil, err
+		}
 	}
 	inbox := f.inbox
 	if inbox == nil {
@@ -375,12 +386,24 @@ func (f *fakeAPI) ReloadIndex(ctx context.Context) (bool, error) {
 // feedCall is a FeedTimeline request's variables, read back.
 type feedCall map[string]any
 
-func (f *fakeAPI) FeedTimeline(ctx context.Context, variables []byte) ([]byte, answerInfo, error) {
+func (f *fakeAPI) HomePage(ctx context.Context) (string, answerInfo, error) {
+	f.record("HomePage", nil)
+	if f.home == nil {
+		return "", answerInfo{}, errors.New("no home page in this test")
+	}
+	return f.home(ctx)
+}
+
+func (f *fakeAPI) FeedTimeline(ctx context.Context, doc string, variables []byte) ([]byte, answerInfo, error) {
 	var v feedCall
 	if err := json.Unmarshal(variables, &v); err != nil {
 		f.t.Errorf("feed variables %s: %v", variables, err)
 	}
 	f.record("FeedTimeline", v)
+	if f.feedByDoc != nil {
+		after, _ := v["after"].(string)
+		return f.feedByDoc(doc, after)
+	}
 	if f.feed == nil {
 		return feedPageJSON(false, ""), f.feedInfo, nil
 	}
@@ -507,6 +530,7 @@ func newHarnessIn(t *testing.T, dir string) *harness {
 		return h.api
 	})
 	h.b.media = &http.Client{Transport: noNetwork{t}}
+	h.b.web = &http.Client{Transport: noNetwork{t}}
 	t.Cleanup(h.b.Close)
 	return h
 }

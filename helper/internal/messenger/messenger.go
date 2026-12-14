@@ -103,17 +103,21 @@ type Messenger struct {
 	people  map[int64]*person
 	msgChat map[string]int64 // Facebook message id → chat key (edits carry no chat)
 	hybrid  map[int64]int64  // Facebook thread key → encrypted chat key
+	left    map[int64]bool   // keys of chats deleted or left (leave)
 	sent    map[int64]bool   // chats load_chats has sent since login
 	asked   map[int64]bool   // threads whose details were asked for
 	more    bool             // Messenger may have older threads
 	minKey  int64            // the oldest thread key paging reached
 	listed  bool             // load_chats said there are no more
 	dirty   map[int64]bool   // chats changed while applying a table
+	// filling is whether missed messages are being asked for, and fillAgain
+	// whether fillHoles was called meanwhile, to start over after.
+	filling, fillAgain bool
 	// replaying is set while kept encrypted messages are read back: they
 	// rebuild the chats without being reported as new.
 	replaying bool
-	waiters   map[int64][]chan struct{}
-	edits     map[string]chan string
+
+	edits map[string]chan string
 
 	// The encrypted backup (backup.go): the device that reads it (nil:
 	// none, or not open), counted by backupGen each time it changes; the
@@ -186,9 +190,10 @@ func (m *Messenger) reset() {
 	m.people = map[int64]*person{}
 	m.msgChat = map[string]int64{}
 	m.hybrid = map[int64]int64{}
+	m.left = map[int64]bool{}
 	m.sent = map[int64]bool{}
 	m.asked = map[int64]bool{}
-	m.waiters = map[int64][]chan struct{}{}
+
 	m.edits = map[string]chan string{}
 	m.contactQueue = nil
 	m.dirty = nil
@@ -454,6 +459,9 @@ func (m *Messenger) onMetaEvent(gen int, evt any, initial *table.LSTable, signal
 		if current {
 			m.ready = false
 		}
+		if m.gen == gen && !m.closed {
+			m.dropped() // also before it was back for good
+		}
 		m.mu.Unlock()
 		if current {
 			m.d.Events.Account(net, proto.Connecting, 0, "", "")
@@ -525,6 +533,7 @@ func (m *Messenger) becameReady(gen int) {
 	m.d.Events.Account(net, proto.Ready, self.id, name, "")
 	m.mu.Lock()
 	m.tellUser(self, true)
+	m.fillHoles() // what the last connection didn't get to
 	m.mu.Unlock()
 }
 
@@ -562,6 +571,7 @@ func (m *Messenger) teardownLocked() {
 	meta, wa := m.meta, m.wa
 	m.meta, m.msgx, m.e2ee, m.wa = nil, nil, nil, nil
 	m.ready, m.e2eeOK = false, false
+	m.dropped()
 	m.gen++
 	if meta != nil || wa != nil {
 		hlog.Go("messenger disconnect", func() {

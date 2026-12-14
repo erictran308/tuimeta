@@ -571,6 +571,9 @@ func (m *Messenger) unsent(limit int) ([]*chat, int) {
 
 // removeChat drops a chat that left the list; m.mu is held.
 func (m *Messenger) removeChat(c *chat) {
+	if c.asking != nil {
+		c.asking.stop(proto.ErrNoChat) // nothing waits for its page
+	}
 	delete(m.chats, c.key)
 	delete(m.byID, c.id)
 	for fb, wa := range m.hybrid {
@@ -585,6 +588,20 @@ func (m *Messenger) removeChat(c *chat) {
 		delete(m.sent, c.id)
 		m.d.Events.ChatRemoved(c.id)
 	}
+}
+
+// leave removes a chat the user deleted or left, with what's kept of it, and
+// notes its keys: a page of it that was on its way doesn't bring it back
+// (applyHistory), only a message or its thread does. m.mu is held.
+func (m *Messenger) leave(c *chat) {
+	m.left[c.key] = true
+	for fb, wa := range m.hybrid {
+		if wa == c.key {
+			m.left[fb] = true
+		}
+	}
+	m.forgetKept(c)
+	m.removeChat(c)
 }
 
 // chatOf is the chat a request names; m.mu is held.

@@ -94,6 +94,23 @@ func TestThreadsRefusesCookiesOfNobodyAndSaysWhatToDoAboutACheckpoint(t *testing
 	}
 }
 
+func TestAThreadsSessionLoggedOutOfIsntTriedAgain(t *testing.T) {
+	h := newThreadsHarness(t)
+	h.login()
+	s, epoch := h.b.sess, h.b.epoch
+	if err := h.b.Logout(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	n := len(h.site.reqs)
+	h.b.keepTrying(s, epoch) // as after one of its waits
+	if len(h.site.reqs) != n {
+		t.Error("asked with an old login's cookies")
+	}
+	if got := accountStates(h.rec); got[len(got)-1] != "logged_out" {
+		t.Errorf("account states = %v", got)
+	}
+}
+
 func TestThreadsResumesASavedSessionAndKeepsTheCookiesThreadsSets(t *testing.T) {
 	dir := t.TempDir()
 	h := newThreadsHarnessIn(t, dir)

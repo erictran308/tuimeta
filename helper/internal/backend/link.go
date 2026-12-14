@@ -101,6 +101,24 @@ type PostLoader interface {
 	LoadPost(ctx context.Context, code, username string, box Box) (proto.Post, error)
 }
 
+type giveWayKey struct{}
+
+// WithGiveWay is ctx for a load in its network's line (load_feed), whose
+// GiveWay calls next: what has the line's next one go.
+func WithGiveWay(ctx context.Context, next func()) context.Context {
+	return context.WithValue(ctx, giveWayKey{}, next)
+}
+
+// GiveWay lets what waits in the line behind this load go before it's
+// through, when it has something long to do first: a linked post opened
+// meanwhile isn't held up. The network then keeps its own loads of the feed
+// one at a time.
+func GiveWay(ctx context.Context) {
+	if next, ok := ctx.Value(giveWayKey{}).(func()); ok {
+		next()
+	}
+}
+
 // PostCode reports whether s can be a post's code in a link: Instagram's
 // shortcodes and Threads' are letters, digits, '-' and '_' (a private
 // account's longer than a public one's).

@@ -157,7 +157,7 @@ When you're logged in to Instagram, the first row of its chats (of every chat, i
 - **Only looking, for now.** Nothing in tuimeta likes, comments, follows or saves. `o` opens the post on instagram.com to do that, and `y` copies its link.
 - **Nothing about what you look at goes to Instagram:** the feed is asked for a page at a time, without the "seen" and viewing reports Instagram's own apps send, and comments are only read. Videos and photos download from Instagram's servers like any other file, when you open them.
 
-Instagram's feed and comments aren't something Meta lets other apps use: tuimeta asks for them the way instagram.com itself does, so a change on Instagram's side can break them until tuimeta follows, and they're one more thing an unofficial client does with your account. The [warning](#tuimeta) at the top applies here too.
+Instagram's feed and comments aren't something Meta lets other apps use: tuimeta asks for them the way instagram.com itself does, so a change on Instagram's side can break them until tuimeta follows, and they're one more thing an unofficial client does with your account. When only the way the website asks for the feed changed, the helper looks up the new one by itself: it loads instagram.com's home page once more as you, then the website's public scripts without your session (6 MB in December 2026, at most 60), at most once in ten minutes. The [warning](#tuimeta) at the top applies here too.
 
 ### Posts people send you
 

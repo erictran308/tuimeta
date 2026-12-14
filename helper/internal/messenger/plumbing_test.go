@@ -6,6 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -32,6 +35,7 @@ import (
 	"github.com/erictran308/tuimeta/helper/internal/browser"
 	"github.com/erictran308/tuimeta/helper/internal/cookies"
 	"github.com/erictran308/tuimeta/helper/internal/download"
+	"github.com/erictran308/tuimeta/helper/internal/hlog"
 	"github.com/erictran308/tuimeta/helper/internal/ids"
 	"github.com/erictran308/tuimeta/helper/internal/proto"
 )
@@ -139,7 +143,7 @@ func TestAPanicWhileApplyingWhatArrivesNeverLeavesMessengerLocked(t *testing.T) 
 		explode(h, startsTyping)
 		h.meta.answer = func([]socket.Task) (*table.LSTable, error) { return aliceTypes(), nil }
 		ref := ids.FileRef{ID: 9, Network: proto.Messenger, Source: &fbSource{URL: "https://scontent.xx.fbcdn.net/p.jpg", Thread: aliceID, MessageID: "mid.$p"}}
-		survive(func() { h.m.refreshURL(context.Background(), ref) })
+		survive(func() { h.m.refreshURL(context.Background(), ref, "") })
 		stillUsable(t, h, "refreshing a file's address")
 	})
 	t.Run("a page of older threads", func(t *testing.T) {
@@ -352,6 +356,43 @@ func TestEncryptedAttachmentsAreDownloadedOnlyUpToTheirKindsLimit(t *testing.T) 
 	dir, _ := h.deps.Session.Dir()
 	if left, _ := filepath.Glob(filepath.Join(dir, "download-*")); len(left) != 0 {
 		t.Errorf("left behind: %v", left)
+	}
+}
+
+func TestTheLogSaysWhyAnEncryptedAttachmentDidntDownloadAndNothingOfIt(t *testing.T) {
+	defer hlog.SetOutput(io.Discard)
+	refused := func(status int) error {
+		return whatsmeow.DownloadHTTPError{Response: &http.Response{StatusCode: status, Request: &http.Request{URL: &url.URL{Host: "secret-host"}}}}
+	}
+	for _, tc := range []struct {
+		err  error
+		path string
+		enc  []byte
+		want string
+	}{
+		{fmt.Errorf("failed to download media from last host: %w", refused(503)), "/secret-path?x=1", []byte("secret-enc"), "why=refused status=503 kind=sticker plain=0 query=1"},
+		{refused(404), "/secret-path", []byte("secret-enc"), "why=refused status=404 kind=sticker plain=0 query=0"},
+		{whatsmeow.ErrInvalidMediaHMAC, "/secret-path?x=1", []byte("secret-hash"), "why=hmac status=0 kind=sticker plain=1 query=1"},
+		{whatsmeow.ErrInvalidMediaEncSHA256, "/secret-path?x=1", nil, "why=encrypted_hash status=0 kind=sticker plain=1 query=1"},
+		{errors.New("secret-text"), "/secret-path?x=1", []byte("secret-enc"), "why=other status=0"},
+	} {
+		h := newHarness(t)
+		h.e2ee.failFile = tc.err
+		ref := waFile(1, tc.path, proto.Sticker, "image/webp", 5)
+		src := ref.Source.(*waSource)
+		src.Integral.FileSHA256, src.Integral.FileEncSHA256, src.Integral.MediaKey = []byte("secret-hash"), tc.enc, []byte("secret-key")
+		var log bytes.Buffer
+		hlog.SetOutput(&log)
+		var buf writeBuf
+		err := h.m.Fetch(context.Background(), ref, &buf)
+		hlog.SetOutput(io.Discard)
+		var pe *proto.Error
+		if !errors.As(err, &pe) || pe.Code != proto.NetworkError {
+			t.Errorf("%v: told %v", tc.err, err)
+		}
+		if !strings.Contains(log.String(), tc.want) || strings.Contains(log.String(), "secret") {
+			t.Errorf("%v: log %q, want %s", tc.err, log.String(), tc.want)
+		}
 	}
 }
 

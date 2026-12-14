@@ -1920,8 +1920,7 @@ func (m *Messenger) waGroupInfo(e *events.GroupInfo) {
 		fbid := int64(j.UserInt())
 		c.members = slices.DeleteFunc(c.members, func(id int64) bool { return id == fbid })
 		if fbid == m.self && (e.Sender == nil || int64(e.Sender.UserInt()) == m.self) {
-			m.forgetKept(c)
-			m.removeChat(c)
+			m.leave(c)
 			return
 		}
 		if actor != "" && (e.Sender == nil || e.Sender.User != j.User) {

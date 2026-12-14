@@ -7,10 +7,20 @@ Older versions' changes are in the git log.
 ### Added
 
 - **An Instagram post's whole caption is at the top of its comments (`c`)**, where the cursor starts: `j` reads on, if it's longer than the pane, and then goes to the comments, over which the caption's first lines stay. `gg` goes back to all of it. `Enter`, `[` / `]` and `y` there are about the post.
+- **When Instagram changes how its website asks for the feed, the helper finds the new way by itself**, as it already did for Threads, instead of the feed staying broken until the next release. This is new traffic: once the feed stops loading for a reason Instagram doesn't name, the helper loads instagram.com's home page once with your session, then the website's public scripts without it (about 6 MB today, at most 60), at most once in ten minutes and, when nothing had changed, not again for an hour. It isn't tried against a real change yet, only against a copy of Instagram's public page. Rebuild the helper.
+
+### Changed
+
+- **The helper's libraries are at their latest** (mautrix-meta, whatsmeow and what they use, but for a few those two hold at older versions), to keep up with Meta. One thing they now do by themselves: on accounts where Facebook turned its "open write" mailbox on, Messenger's newest threads are asked for again after a reconnect, and when Facebook says something changed without saying what, at most every 30 seconds. They come with only a few messages each, so in a chat you've opened the helper asks for the ones between those and what it has, as scrolling up does, and they show in their places. All of it only reads.
 
 ### Fixed
 
+- **Instagram's feed is asked for as the website now asks for it.** The feed stopped loading in December 2026, with the website on a newer version of its query than tuimeta. This is the helper's: rebuild it.
+- **`helper.log` says why a feed or an encrypted Messenger file didn't load**: the status the server answered with and what was wrong, in fixed words and numbers, never an address or anything of the message.
 - **An Instagram post's caption is no longer cut off by the bottom of the window.** A tall photo took the room of all but two of its lines. Now a photo leaves room for up to eight, though it keeps at least half the window, and the selected post shows as much of its caption as fits, ending with `…` if there's more.
+- **A message that came, changed or was deleted just as a page of its chat loaded is no longer missed.** The page could have been put together a moment before, and showed the chat without it until it was opened again.
+- **A Messenger chat you deleted or left no longer comes back** when a page of it was still loading. It showed up again, half empty, until the next start.
+- **After logging out of Instagram or Threads, nothing still waiting its turn goes out with the old session.**
 - **When none of a post's comments loaded, `r` asks for them again.** Moving the cursor said "No comments yet" instead, and only closing and opening them again asked.
 
 ## 0.10.0 (2026-12-07)

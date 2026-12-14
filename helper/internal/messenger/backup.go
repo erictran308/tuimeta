@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waArmadilloBackupMessage"
@@ -25,6 +26,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
+	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory/opaque"
 
 	"github.com/erictran308/tuimeta/helper/internal/history"
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
@@ -108,7 +110,7 @@ func (h *historyConn) GetBackup(ctx context.Context) (*securehistory.Backup, err
 }
 
 func (h *historyConn) Enroll(ctx context.Context, backup *securehistory.Backup, self int64, pin []byte, identity *keys.KeyPair) (*securehistory.Device, error) {
-	recovery, err := h.cli.RecoverPIN(ctx, backup, pin)
+	recovery, err := h.cli.RecoverPIN(ctx, backup, viewed(pin))
 	if err != nil {
 		return nil, err
 	}
@@ -128,21 +130,19 @@ func (h *historyConn) Enroll(ctx context.Context, backup *securehistory.Backup, 
 	return h.cli.AddDevice(ctx, enrollment)
 }
 
+// viewed is pin as the string securehistory takes since December 2026,
+// without a copy of it: a string can't be overwritten, and the PIN must be
+// once it's been used. It's the same bytes, so it's good only until they're
+// cleared, after Enroll returns; securehistory takes a copy of its own for
+// the exchange, as it always did, and holds on to nothing of this one.
+func viewed(pin []byte) string {
+	return unsafe.String(unsafe.SliceData(pin), len(pin))
+}
+
 func (h *historyConn) Page(ctx context.Context, dev *securehistory.Device, thread string, isGroup bool, self int64, before int64, count int) (*backupPage, error) {
 	r, err := h.cli.FetchMessages(ctx, dev, thread, true, before, count)
 	if err != nil {
-		// securehistory says these only in words (looked for inside, should
-		// it wrap them some day). Only the server's own "no longer
-		// available" or another backup's answer closes it: "not enrolled"
-		// also comes of a page without its app id, which keys forgotten for
-		// it wouldn't mend.
-		switch msg := err.Error(); {
-		case strings.Contains(msg, "archive is no longer available"), strings.Contains(msg, "archive response belongs to a different backup"):
-			return nil, errBackupGone
-		case strings.Contains(msg, "archive thread was not found"):
-			return nil, errBackupNoThread
-		}
-		return nil, err
+		return nil, pageError(err)
 	}
 	out := &backupPage{Before: r.Range.Before, More: *r.Range.HasMoreBefore}
 	use := dev
@@ -152,8 +152,90 @@ func (h *historyConn) Page(ctx context.Context, dev *securehistory.Device, threa
 		}
 		out.Device = use
 	}
-	out.Messages = r.Decrypt(ctx, use, thread, self, isGroup)
+	var partial int
+	out.Messages, partial = wholeMessages(r, func(r *securehistory.MessageRange) []*securehistory.DecryptedMessage {
+		return r.Decrypt(ctx, use, thread, self, isGroup)
+	})
+	if partial > 0 {
+		hlog.Warn("messenger: backup messages left out", hlog.Int("partial", int64(partial)))
+	}
 	return out, nil
+}
+
+// wholeMessages is a page's messages decrypted, without those with
+// something filed with them (an edit, a reaction, an unsend) that didn't
+// decrypt, and how many of those there were. Since December 2026
+// securehistory gives such a message without what it couldn't read, and
+// that may be its sender taking it back: one that's gone must not show.
+func wholeMessages(r *securehistory.MessageRange, decrypt func(*securehistory.MessageRange) []*securehistory.DecryptedMessage) (out []*securehistory.DecryptedMessage, partial int) {
+	// One at a time, so it's known which came of which.
+	one := func(am *securehistory.ArchiveMessage) []*securehistory.DecryptedMessage {
+		page := *r
+		page.Messages = []*securehistory.ArchiveMessage{am}
+		return decrypt(&page)
+	}
+	for _, am := range r.Messages {
+		got := one(am)
+		if len(got) == 1 && lacksFiled(am, got[0], one) {
+			partial++
+			continue
+		}
+		out = append(out, got...)
+	}
+	return out, partial
+}
+
+// lacksFiled reports whether dm, decrypted from am, lacks any of what's
+// filed with it. An Echo message (the backup's older kind) has that inside
+// it, and doesn't decrypt at all when it can't be read.
+func lacksFiled(am *securehistory.ArchiveMessage, dm *securehistory.DecryptedMessage, one func(*securehistory.ArchiveMessage) []*securehistory.DecryptedMessage) bool {
+	p := am.Protobufs
+	if p == nil || (p.Message == nil && p.Unencrypted == nil && p.MinosMessage == nil) {
+		return false
+	}
+	// A null entry counts as one that didn't decrypt, though securehistory
+	// skips it: GraphQL puts null for an item it couldn't give, so something
+	// is filed there, and nothing says it isn't the unsend.
+	if len(dm.Supplementals) == len(p.Supplementals)+len(p.MinosSupplementals) {
+		return false
+	}
+	// Fewer: one didn't decrypt, or two go by the same key. Each on its own
+	// tells which.
+	reads := func(filed securehistory.ArchiveProtobufs) bool {
+		alone := *am
+		alone.Protobufs = &filed
+		got := one(&alone)
+		return len(got) == 1 && len(got[0].Supplementals) == 1
+	}
+	for i := range p.Supplementals {
+		filed := *p
+		filed.Supplementals, filed.MinosSupplementals = p.Supplementals[i:i+1], nil
+		if !reads(filed) {
+			return true
+		}
+	}
+	for i := range p.MinosSupplementals {
+		filed := *p
+		filed.Supplementals, filed.MinosSupplementals = nil, p.MinosSupplementals[i:i+1]
+		if !reads(filed) {
+			return true
+		}
+	}
+	return false
+}
+
+// pageError is what a page of the backup that couldn't be had says of the
+// backup itself. Only the server's own "no longer available" or another
+// backup's answer closes it: "not enrolled" also comes of a page without its
+// app id, which keys forgotten for it wouldn't mend.
+func pageError(err error) error {
+	switch {
+	case errors.Is(err, securehistory.ErrArchiveDeleted), errors.Is(err, securehistory.ErrArchiveBackupMismatch):
+		return errBackupGone
+	case errors.Is(err, securehistory.ErrArchiveThreadNotFound):
+		return errBackupNoThread
+	}
+	return err
 }
 
 // backupClient is the backup's requests for the current connection, or nil
@@ -313,6 +395,10 @@ func (m *Messenger) RestoreHistory(ctx context.Context, pin []byte) error {
 				left := max(*rec.AttemptsRemaining, 0)
 				m.backupTries = &left
 				m.setBackupState(proto.HistoryLocked)
+			case wrongPIN(err):
+				// One fewer than it last said, which no longer holds.
+				m.backupTries = nil
+				m.setBackupState(proto.HistoryLocked)
 			case errors.Is(err, securehistory.ErrNoPINBackup):
 				m.backupInfo, m.backupTries = nil, nil
 				m.setBackupState(proto.HistoryNone)
@@ -391,13 +477,21 @@ type enrolled struct {
 	dev  *securehistory.Device
 }
 
+// wrongPIN reports whether err says the PIN typed isn't the backup's, which
+// the exchange itself shows, whether or not Messenger counts the tries. A
+// RecoveryError has only the text of opaque's own error.
+func wrongPIN(err error) bool {
+	var rec *securehistory.RecoveryError
+	return errors.Is(err, opaque.ErrInvalidPIN) || errors.As(err, &rec) && rec.Code == opaque.ErrInvalidPIN.Error()
+}
+
 // backupError turns what the backup's requests failed with into a sentence.
 func backupError(err error) error {
 	var rec *securehistory.RecoveryError
 	var refused *securehistory.EnrollmentError
 	switch {
 	case errors.As(err, &rec) && rec.AttemptsRemaining != nil:
-		// Only an answer that counts the tries is about the PIN.
+		// An answer that counts the tries is about the PIN.
 		if *rec.AttemptsRemaining <= 0 {
 			return proto.Err(proto.PINLocked, "No tries are left: Messenger has locked this backup. Only resetting the PIN in Messenger's app opens it again, without its history.")
 		}
@@ -406,6 +500,8 @@ func backupError(err error) error {
 			tries = "try"
 		}
 		return proto.Err(proto.WrongPIN, fmt.Sprintf("That isn't the PIN: %d %s left.", *rec.AttemptsRemaining, tries))
+	case wrongPIN(err):
+		return proto.Err(proto.WrongPIN, "That isn't the PIN. Messenger allows a few tries, and didn't say how many are left.")
 	case errors.As(err, &rec):
 		// Messenger refused without saying the PIN was wrong (busy, or
 		// limiting tries): nothing says it was, so the user isn't told so.
@@ -1099,14 +1195,19 @@ func changes(evt *events.FBMessage, parentID string, sender waTypes.JID) bool {
 
 // unsent reports whether evt, filed in the backup with the message
 // parentID, takes that message back: an unsend from its sender, the only
-// one who can unsend it here too.
+// one who can unsend it here too. One that names no message is about the
+// one it's filed with, as the connector has it.
 func unsent(evt *events.FBMessage, parentID string, sender waTypes.JID) bool {
 	consumer, ok := evt.Message.(*waConsumerApplication.ConsumerApplication)
 	if !ok {
 		return false
 	}
 	rv := consumer.GetPayload().GetApplicationData().GetRevoke()
-	return rv != nil && rv.GetKey().GetID() == parentID && evt.Info.Sender.ToNonAD() == sender.ToNonAD()
+	if rv == nil || evt.Info.Sender.ToNonAD() != sender.ToNonAD() {
+		return false
+	}
+	target := rv.GetKey().GetID()
+	return target == "" || target == parentID
 }
 
 // backupEvent is one message of the backup as an encrypted message event,

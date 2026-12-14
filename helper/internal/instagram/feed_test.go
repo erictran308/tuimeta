@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -495,6 +497,46 @@ func TestAnErrorStatusSaysWhatItsAnswerSays(t *testing.T) {
 	}
 }
 
+func TestAFeedThatFailsWithNothingSaidIsToldApartInTheLog(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		info answerInfo
+		err  error
+		want []string
+	}{
+		{"an error status with an empty body", answerInfo{status: 500, host: "www.instagram.com", path: feedPath},
+			fmt.Errorf("%w: %w", httpclient.ErrMaxRetriesReached, fmt.Errorf("%w 500", httpclient.ErrUnexpectedError)),
+			[]string{"feed refused", "status=500", "body=empty", "from=same"}},
+		{"no answer", answerInfo{},
+			fmt.Errorf("%w: %w", httpclient.ErrMaxRetriesReached, fmt.Errorf("%w: %w", httpclient.ErrRequestFailed, &net.OpError{Op: "dial", Err: errors.New("to 192.0.2.7")})),
+			[]string{"feed failed", "why=not_sent", "*net.OpError"}},
+		{"redirects without end", answerInfo{},
+			fmt.Errorf("%w: %w", httpclient.ErrRequestFailed, httpclient.ErrTooManyRedirects),
+			[]string{"feed failed", "why=redirects"}},
+	} {
+		log := &logBuffer{}
+		hlog.SetOutput(log)
+		t.Cleanup(func() { hlog.SetOutput(io.Discard) })
+		h := newHarness(t)
+		h.b.feed.gap = time.Millisecond
+		h.api.feed = func(string) ([]byte, error) { return nil, tc.err }
+		h.api.feedInfo = tc.info
+		h.login(mailbox(t, "", false))
+		var pe *proto.Error
+		if _, _, err := h.b.LoadFeed(context.Background(), 10, false, backend.Box{}, ""); !errors.As(err, &pe) || pe.Message != errFeed {
+			t.Errorf("%s: got %v", tc.name, err)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(log.String(), w) {
+				t.Errorf("%s: no %s in %q", tc.name, w, log.String())
+			}
+		}
+		if strings.Contains(log.String(), "192.0.2.7") {
+			t.Errorf("%s: the log quotes the error: %q", tc.name, log.String())
+		}
+	}
+}
+
 func TestStaleTokensBesideAnEmptyFeedReload(t *testing.T) {
 	stale := []byte(`{"data":{"xdt_api__v1__feed__timeline__connection":null},"errors":[{"message":"Sorry","code":1357004}]}`)
 	h := newHarness(t)
@@ -692,6 +734,22 @@ func TestTheFeedRequestAsksForPagesAndNothingAboutViews(t *testing.T) {
 		}
 		if _, ok := v["after"]; !ok {
 			t.Error("no after: the website sends null for the first page")
+		}
+		// The query's document declares these and no others: one missing can
+		// be refused.
+		flags := map[string]bool{}
+		for k, val := range v {
+			if name, ok := strings.CutPrefix(k, "__relay_internal__pv__"); ok {
+				flags[strings.TrimSuffix(name, "relayprovider")], _ = val.(bool)
+			}
+		}
+		want := map[string]bool{
+			"PolarisShortDramaEnabled": true, "PolarisProductTagIndicatorEnabled": false, "PolarisLinksInMediaEnabled": false,
+			"PolarisMultiCaptionCarouselEnabled": true, "PolarisThreadsStyleCommentsEnabled": false, "PolarisReelsRecoDebugOverlayEnabled": false,
+			"PolarisLegalReportEnabled": false, "PolarisAdDebugToolEnabled": false, "PolarisSuggestedUserFeedUnitCardsEnabled": true,
+		}
+		if !maps.Equal(flags, want) {
+			t.Errorf("flags %v, want %v", flags, want)
 		}
 	}
 

@@ -139,7 +139,9 @@ func (s *Server) noteViews(params json.RawMessage) {
 
 func (s *Server) loadFeed(c *call) (any, error) {
 	s.noteViews(c.params)
+	ctx := c.ctx
 	if c.turn != nil {
+		ctx = backend.WithGiveWay(ctx, c.turn.done)
 		// Given up while waiting, wait lets the next one go in its turn.
 		if err := c.turn.wait(c.ctx); err != nil {
 			return nil, err
@@ -172,7 +174,7 @@ func (s *Server) loadFeed(c *call) (any, error) {
 	if err := s.ready(n); err != nil {
 		return nil, err
 	}
-	posts, more, err := f.LoadFeed(c.ctx, feedLimit(p.Limit), p.Fresh, feedBox(p.Width, p.Height), kind)
+	posts, more, err := f.LoadFeed(ctx, feedLimit(p.Limit), p.Fresh, feedBox(p.Width, p.Height), kind)
 	if err != nil {
 		return nil, err
 	}

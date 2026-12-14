@@ -100,6 +100,35 @@ func unreachable(err error) bool {
 		errors.As(err, &netErr)
 }
 
+// failureClass is what went wrong with a request, for helper.log: the
+// library's errors are nearly all of one Go type, which says nothing. The
+// session's trouble comes first, as it can be what made a request fail, then
+// what came of the last try, before that the tries ran out.
+func failureClass(err error) string {
+	for _, c := range []struct {
+		is   error
+		word string
+	}{
+		{httpclient.ErrChallengeRequired, "challenge"},
+		{httpclient.ErrCheckpointRequired, "checkpoint"},
+		{httpclient.ErrConsentRequired, "consent"},
+		{httpclient.ErrAccountSuspended, "suspended"},
+		{httpclient.ErrTokenInvalidated, "session_ended"},
+		{instameow.ErrInboxMissingViewer, "no_viewer"},
+		{httpclient.ErrTooManyRedirects, "redirects"},
+		{httpclient.ErrRateLimited, "rate_limited"},
+		{httpclient.ErrUnexpectedError, "status"},
+		{httpclient.ErrResponseReadFailed, "answer_cut"},
+		{httpclient.ErrRequestFailed, "not_sent"},
+		{httpclient.ErrMaxRetriesReached, "retries"},
+	} {
+		if errors.Is(err, c.is) {
+			return c.word
+		}
+	}
+	return "other"
+}
+
 // requestError turns a failed request into what tuimeta is told: what was
 // being done (failed, one sentence) unless the session itself is in
 // trouble, which says what to do about that instead.

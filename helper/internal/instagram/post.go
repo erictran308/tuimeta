@@ -74,7 +74,7 @@ var _ backend.PostLoader = (*Instagram)(nil)
 
 // LoadPost is the post a link's code names, as its page on instagram.com
 // shows it. A link's username isn't needed.
-func (b *Instagram) LoadPost(ctx context.Context, code, _ string, box backend.Box) (proto.Post, error) {
+func (b *Instagram) LoadPost(ctx context.Context, code, _ string, box backend.Box) (_ proto.Post, failed error) {
 	pk, ok := shortcodePK(code)
 	if !ok {
 		return proto.Post{}, errNotAPostCode
@@ -86,9 +86,16 @@ func (b *Instagram) LoadPost(ctx context.Context, code, _ string, box backend.Bo
 	b.mu.Lock()
 	epoch := b.epoch
 	b.mu.Unlock()
+	asked := ctx
+	ctx, cancel := conn.bound(ctx)
+	defer cancel()
+	defer func() { failed = conn.why(asked, failed) }()
 	f := &b.feed
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := conn.over(ctx); err != nil {
+		return proto.Post{}, err // called off, or logged out of, while it waited
+	}
 	f.sync(epoch)
 	if err := f.wait(ctx); err != nil {
 		return proto.Post{}, err

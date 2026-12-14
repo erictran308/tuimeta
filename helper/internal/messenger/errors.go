@@ -29,8 +29,11 @@ var (
 	errNetwork          = proto.Err(proto.NetworkError, "Can't reach Facebook; check the connection and try again.")
 	errPage             = proto.Err(proto.NetworkError, "Facebook's Messenger page didn't load as expected; try again in a minute.")
 	errNotConnected     = proto.Err(proto.NetworkError, "Messenger isn't connected right now; try again in a moment.")
-	errNoE2EE           = proto.Err(proto.NetworkError, "Encrypted chats aren't connected right now; try again in a moment.")
-	errRefused          = proto.Err(proto.NetworkError, "Messenger didn't accept that; try again.")
+	// errDropped is a page the connection went before it came, so that
+	// nothing waits for it (dropped).
+	errDropped = proto.Err(proto.NetworkError, errNotConnected.Message)
+	errNoE2EE  = proto.Err(proto.NetworkError, "Encrypted chats aren't connected right now; try again in a moment.")
+	errRefused = proto.Err(proto.NetworkError, "Messenger didn't accept that; try again.")
 )
 
 // loginError turns what loading the Messenger page with the cookies failed

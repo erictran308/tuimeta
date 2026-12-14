@@ -98,8 +98,10 @@ func TestAnAnswerWithoutAPageSaysWhyInTheLog(t *testing.T) {
 		want       []string
 		told       *proto.Error
 	}{
-		{"GraphQL's errors", `{"errors":[{"message":"SeCrEt42 not found","severity":"CRITICAL","code":1675004}],"data":null,"status":"ok"}`,
-			[]string{"err=no_feed_page", "body=json", "values=1", "code=1675004"}, errFeedAnswer},
+		{"GraphQL's errors", `{"errors":[{"message":"SeCrEt42 not found","severity":"CRITICAL","code":1675030}],"data":null,"status":"ok"}`,
+			[]string{"err=no_feed_page", "body=json", "values=1", "code=1675030"}, errFeedAnswer},
+		{"too fast, by its number alone", `{"errors":[{"message":"SeCrEt42","code":1675004}],"data":null}`,
+			[]string{"err=no_feed_page", "code=1675004"}, errRateLimited},
 		{"Meta's please log in, behind its guard", `for (;;);{"__ar":1,"error":1357001,"errorSummary":"SeCrEt42"}`,
 			[]string{"err=no_feed_page", "body=guard", "code=1357001"}, errSessionEnded},
 		{"data without the feed", `{"data":{"xdt_viewer":{"id":"SeCrEt42"}},"status":"ok"}`,

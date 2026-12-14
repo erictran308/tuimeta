@@ -218,6 +218,7 @@ type fakeE2EE struct {
 	served    int64 // bytes DownloadFBToFile handed over
 	group     *waTypes.GroupInfo
 	failSend  error
+	failFile  error // what DownloadFBToFile says instead of a file
 }
 
 type sentFB struct {
@@ -280,7 +281,11 @@ func (f *fakeE2EE) SendChatPresence(_ context.Context, purpose string, _ waTypes
 func (f *fakeE2EE) DownloadFBToFile(_ context.Context, t *waMediaTransport.WAMediaTransport_Integral, _ whatsmeow.MediaType, file whatsmeow.File) error {
 	f.mu.Lock()
 	data, ok := f.files[t.GetDirectPath()]
+	fail := f.failFile
 	f.mu.Unlock()
+	if fail != nil {
+		return fail
+	}
 	if !ok {
 		return errors.New("no such file")
 	}

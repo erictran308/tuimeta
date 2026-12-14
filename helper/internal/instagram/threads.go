@@ -182,10 +182,17 @@ func (t *Threads) save(s *threadsSession, epoch int) {
 }
 
 // connect loads threads.com's home page with the session: it's logged in
-// if the page has who. t.net is taken.
-func (t *Threads) connect(ctx context.Context, s *threadsSession) error {
+// if the page has who. Nothing is asked for once a login or logout since
+// (epoch) has made the session stale. t.net is taken.
+func (t *Threads) connect(ctx context.Context, s *threadsSession, epoch int) error {
 	t.net.Lock()
 	defer t.net.Unlock()
+	t.mu.Lock()
+	stale := t.epoch != epoch
+	t.mu.Unlock()
+	if stale {
+		return errThreadsLoginChanged
+	}
 	_, err := t.load(ctx, s, threadsBase+"/", "")
 	return err
 }
@@ -224,7 +231,7 @@ func (t *Threads) keepTrying(s *threadsSession, epoch int) {
 		t.mu.Lock()
 		base := t.base
 		t.mu.Unlock()
-		err := t.connect(base, s)
+		err := t.connect(base, s, epoch)
 		if err == nil {
 			t.establish(s, epoch)
 			return
@@ -292,7 +299,7 @@ func (t *Threads) LoginCookies(ctx context.Context, set cookies.Set, as browser.
 	t.account(proto.Connecting, "")
 	t.mu.Unlock()
 
-	err := t.connect(ctx, s)
+	err := t.connect(ctx, s, epoch)
 	if err == nil && t.establish(s, epoch) {
 		return nil
 	}

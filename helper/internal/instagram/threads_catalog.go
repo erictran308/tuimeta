@@ -250,7 +250,8 @@ var errBadFlag = errors.New("threads: a flag's code can't be read")
 // flagExpr reads the code of a provider's get(): the shapes the website's
 // providers have, and nothing else. Gates (gkx) read as the page shipped
 // them, false when it didn't, as the website's own code has them;
-// experiments (qex) and settings (MetaConfig) as shipped, null when not.
+// experiments (qex), knobs (justknobx) and settings (MetaConfig) as shipped,
+// null when not.
 type flagExpr struct {
 	src   string
 	at    int
@@ -328,6 +329,7 @@ func (ex *flagExpr) eq() (any, error) {
 var (
 	flagGate     = regexp.MustCompile(`^r\("gkx"\)\("(\d+)"\)`)
 	flagExp      = regexp.MustCompile(`^r\("qex"\)\._\("(\d+)"\)`)
+	flagKnob     = regexp.MustCompile(`^r\("justknobx"\)\._\("(\d+)"\)`)
 	flagSetting  = regexp.MustCompile(`^r\("MetaConfig"\)\._\("(\d+)"(?:,(!0|!1))?\)`)
 	flagProvider = regexp.MustCompile(`^r\("([A-Za-z0-9]+)\.relayprovider"\)\.get\(\)`)
 	flagNumber   = regexp.MustCompile(`^-?\d+`)
@@ -366,6 +368,10 @@ func (ex *flagExpr) atom() (any, error) {
 	if m := flagExp.FindStringSubmatch(rest); m != nil {
 		ex.at += len(m[0])
 		return ex.shipped(func(p *threadsPage) json.RawMessage { return p.qex[m[1]] }), nil
+	}
+	if m := flagKnob.FindStringSubmatch(rest); m != nil {
+		ex.at += len(m[0])
+		return ex.shipped(func(p *threadsPage) json.RawMessage { return p.knobs[m[1]] }), nil
 	}
 	if m := flagSetting.FindStringSubmatch(rest); m != nil {
 		ex.at += len(m[0])
@@ -437,7 +443,9 @@ func same(a, b any) bool {
 
 // discovery reads the website's bundles one at a time for what the wanted
 // queries need: each one's doc id, kind and variables, and the code of the
-// providers their flags (and those providers) read.
+// providers their flags (and those providers) read. Instagram's website is
+// built the same way, and its feed query is found with this too
+// (feed_query.go).
 type discovery struct {
 	want      []string
 	docs      map[string]string
@@ -456,23 +464,24 @@ var (
 	discArg      = regexp.MustCompile(`kind:"LocalArgument",name:"([A-Za-z0-9_]+)"`)
 )
 
-// scan reads one bundle; true if it held anything of what's wanted.
+// scan reads one bundle; true if it held anything of what's wanted. What it
+// keeps is copied, or a few words would hold the whole bundle in memory.
 func (d *discovery) scan(js string) bool {
 	found := false
 	for _, q := range d.want {
 		qq := regexp.QuoteMeta(q)
-		params := regexp.MustCompile(`params:\{id:(?:"(\d+)"|[a-z]\("` + qq + `_threadsRelayOperation"\)),metadata:\{[^}]*\},name:"` + qq + `",operationKind:"(\w+)"`)
+		params := regexp.MustCompile(`params:\{id:(?:"(\d+)"|[a-z]\("` + qq + `_(?:threads|instagram)RelayOperation"\)),metadata:\{[^}]*\},name:"` + qq + `",operationKind:"(\w+)"`)
 		if m := params.FindStringSubmatch(js); m != nil {
 			found = true
-			d.kinds[q] = m[2]
+			d.kinds[q] = strings.Clone(m[2])
 			if m[1] != "" {
-				d.docs[q] = m[1]
+				d.docs[q] = strings.Clone(m[1])
 			}
 		}
-		op := regexp.MustCompile(`__d\("` + qq + `_threadsRelayOperation",\[\],\(function\([a-z,]+\)\{[a-z]\.exports="(\d+)"\}\)`)
+		op := regexp.MustCompile(`__d\("` + qq + `_(?:threads|instagram)RelayOperation",\[\],\(function\([a-z,]+\)\{[a-z]\.exports="(\d+)"\}\)`)
 		if m := op.FindStringSubmatch(js); m != nil {
 			found = true
-			d.docs[q] = m[1]
+			d.docs[q] = strings.Clone(m[1])
 		}
 		// The full definition is the module that declares the most
 		// variables: a parameters-only module names the query too.
@@ -491,6 +500,9 @@ func (d *discovery) scan(js string) bool {
 				}
 			}
 			if len(args) > len(d.vars[q]) {
+				for i := range args {
+					args[i] = strings.Clone(args[i])
+				}
 				d.vars[q] = args
 				found = true
 			}
@@ -499,7 +511,7 @@ func (d *discovery) scan(js string) bool {
 	}
 	for _, m := range discProvider.FindAllStringSubmatch(js, -1) {
 		if _, ok := d.providers[m[1]]; !ok {
-			d.providers[m[1]] = m[2]
+			d.providers[strings.Clone(m[1])] = strings.Clone(m[2])
 			found = true
 		}
 	}
@@ -534,10 +546,18 @@ func (d *discovery) done() bool {
 	if len(qs) != len(d.want) {
 		return false
 	}
-	var todo []string
 	for _, q := range qs {
-		todo = append(todo, q.Flags...)
+		if !d.worked(q.Flags...) {
+			return false
+		}
 	}
+	return true
+}
+
+// worked reports whether every one of these providers, and every one they
+// read in turn, has its code.
+func (d *discovery) worked(todo ...string) bool {
+	todo = slices.Clone(todo)
 	seen := map[string]bool{}
 	for len(todo) > 0 {
 		p := todo[len(todo)-1]

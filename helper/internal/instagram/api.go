@@ -55,10 +55,13 @@ type api interface {
 	// attachment id a media message then names.
 	Upload(ctx context.Context, threadKey int64, name, mime string, data []byte, voice bool) (int64, error)
 
-	// FeedTimeline sends the website's feed query with variables
-	// (feedVariables) and returns the answer's body, also with an error,
-	// when Instagram said why, and what came with it, for the log.
-	FeedTimeline(ctx context.Context, variables []byte) ([]byte, answerInfo, error)
+	// FeedTimeline sends the website's feed query, its persisted document
+	// doc with variables (feedDef), and returns the answer's body, also with
+	// an error, when Instagram said why, and what came with it, for the log.
+	FeedTimeline(ctx context.Context, doc string, variables []byte) ([]byte, answerInfo, error)
+	// HomePage loads instagram.com's home page with the session, as one
+	// typed in, and says where it came from.
+	HomePage(ctx context.Context) (string, answerInfo, error)
 	// ReloadIndex loads instagram.com's page again for fresh tokens, unless
 	// it did within 15 minutes; true when it did.
 	ReloadIndex(ctx context.Context) (bool, error)
@@ -132,7 +135,7 @@ func (r realAPI) Upload(ctx context.Context, threadKey int64, name, mime string,
 // of the new page's tokens and be refused, and two requests can share a
 // number. That's a data race the library has for its own requests too;
 // its lock isn't reachable from here.
-func (r realAPI) FeedTimeline(ctx context.Context, variables []byte) ([]byte, answerInfo, error) {
+func (r realAPI) FeedTimeline(ctx context.Context, doc string, variables []byte) ([]byte, answerInfo, error) {
 	cli := r.GetHTTP()
 	base := r.GetEndpoint("base_url")
 	q := cli.NewHTTPQuery()
@@ -140,7 +143,7 @@ func (r realAPI) FeedTimeline(ctx context.Context, variables []byte) ([]byte, an
 	q.FbAPIReqFriendlyName = feedQuery
 	q.Variables = string(variables)
 	q.ServerTimestamps = "true"
-	q.DocID = feedDocID
+	q.DocID = doc
 	q.Crn = "comet.igweb.PolarisFeedRoute"
 	form, err := qs.Values(q)
 	if err != nil {
@@ -149,12 +152,26 @@ func (r realAPI) FeedTimeline(ctx context.Context, variables []byte) ([]byte, an
 	h := cli.BuildHeaders(true, false)
 	feedQueryHeaders(h, base)
 	resp, body, err := cli.MakeRequest(ctx, base+feedPath, http.MethodPost, h, []byte(form.Encode()), types.FORM)
+	r.takeCookies(resp)
+	return body, infoOf(resp), err
+}
+
+// takeCookies keeps what cookies instagram.com's answer sets, as instameow's
+// page loads do, an answer that says no too; never another host's.
+func (r realAPI) takeCookies(resp *http.Response) {
 	if a := infoOf(resp); a.host == "www.instagram.com" || a.host == "instagram.com" {
-		// Keep what cookies instagram.com's answer sets, as instameow's page
-		// loads do, an answer that says no too; never another host's.
 		r.GetCookies().UpdateFromResponse(resp)
 	}
-	return body, infoOf(resp), err
+}
+
+// HomePage is a navigation to instagram.com's home page, with the headers
+// instameow loads the inbox page with. It's asked for once: one that fails
+// isn't worth the library's 45 seconds of tries.
+func (r realAPI) HomePage(ctx context.Context) (string, answerInfo, error) {
+	cli := r.GetHTTP()
+	resp, body, err := cli.MakeRequestOnce(ctx, r.GetEndpoint("base_url")+"/", http.MethodGet, cli.BuildHeaders(true, true), nil, types.NONE)
+	r.takeCookies(resp)
+	return string(body), infoOf(resp), err
 }
 
 // Comments is the web client's request for a post's comments, or a

@@ -43,6 +43,11 @@ const (
 	// Instagram can't be reached.
 	retryFirst = 5 * time.Second
 	retryMax   = 5 * time.Minute
+	// viewerlessTries is how often a resumed session is tried again when
+	// the inbox page leaves out who's logged in: Instagram serves such a
+	// page now and then to a session that's fine, and always to one that's
+	// over.
+	viewerlessTries = 5
 	// closeWait is how long Close waits for the sockets to shut.
 	closeWait = 800 * time.Millisecond
 )
@@ -66,6 +71,11 @@ type Instagram struct {
 	dial func(*mcookies.Cookies, browser.Identity, instameow.EventHandler) api
 	// media fetches files from Instagram's CDN (tests swap its transport).
 	media *http.Client
+	// web fetches the website's JavaScript, without cookies, when the feed's
+	// query has to be read again (feed_query.go; tests swap its transport).
+	web *http.Client
+	// retry is keepTrying's first wait (retryFirst; tests shorten it).
+	retry time.Duration
 
 	// mu guards everything below, and is held while events are written, so
 	// an older state of a chat never follows a newer one.
@@ -73,6 +83,11 @@ type Instagram struct {
 	base  context.Context
 	epoch int         // counts logins, logouts and quitting: a stale attempt stops
 	conn  *connection // nil while logged out, broken or reconnecting
+	// login ends (endLogin) with the login the account has: at a logout,
+	// another login or quitting (newLogin), or once Instagram ends the
+	// session. A connection only made again (reconnect) is the same login's.
+	login    context.Context
+	endLogin context.CancelFunc
 	// as is the browser this session says it is, from the login that
 	// started it; every connection and download says the same.
 	as    browser.Identity
@@ -105,6 +120,7 @@ type connection struct {
 	as      browser.Identity
 	ctx     context.Context
 	cancel  context.CancelFunc
+	login   context.Context // the login's it was made for (Instagram.login)
 
 	connected chan struct{} // closed at the first Connected
 	connOnce  sync.Once
@@ -115,6 +131,40 @@ type connection struct {
 	// (under b.mu); before that, socket news doesn't change the account
 	// state.
 	established bool
+}
+
+// bound is ctx for work that goes with the connection's login: it ends as
+// that does too, at a logout, another login or the session's end, so nothing
+// more is asked for with its cookies. The connection may be made again
+// meanwhile: the cookies are the same, and the work goes on.
+func (c *connection) bound(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.login, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// over is why bound work, with the ctx bound gave it, can't go on, if it
+// can't: it was called off, or the login ended, which ctx itself hears of
+// only a moment later.
+func (c *connection) over(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.login.Err()
+}
+
+// why is what to say of bound work that failed with err: that Instagram
+// isn't connected, when it was cut short by the login's end and not by
+// whoever asked for it (asked is its own context). What Instagram answered
+// says more, the session's end included.
+func (c *connection) why(asked context.Context, err error) error {
+	if errors.Is(err, context.Canceled) && c.login.Err() != nil && asked.Err() == nil {
+		return errNotConnected
+	}
+	return err
 }
 
 var _ backend.Backend = (*Instagram)(nil)
@@ -130,9 +180,19 @@ func New(deps backend.Deps) backend.Backend {
 }
 
 func newInstagram(deps backend.Deps, dial func(*mcookies.Cookies, browser.Identity, instameow.EventHandler) api) *Instagram {
-	b := &Instagram{d: deps, dial: dial, media: newMediaClient(), base: context.Background(), state: proto.LoggedOut, as: browser.Default()}
+	b := &Instagram{d: deps, dial: dial, media: newMediaClient(), feed: feedState{loads: make(chan struct{}, 1)}, web: newThreadsWeb(), retry: retryFirst, base: context.Background(), state: proto.LoggedOut, as: browser.Default()}
+	b.login, b.endLogin = context.WithCancel(b.base)
 	b.reset()
 	return b
+}
+
+// newLogin counts a login, a logout or quitting, and ends what the one
+// before had under way; b.mu is held.
+func (b *Instagram) newLogin() int {
+	b.endLogin()
+	b.login, b.endLogin = context.WithCancel(b.base)
+	b.epoch++
+	return b.epoch
 }
 
 // reset forgets the account's chats and people; b.mu is held (or b is new).
@@ -169,6 +229,8 @@ func (b *Instagram) Start(ctx context.Context) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.base = ctx
+	b.endLogin()
+	b.login, b.endLogin = context.WithCancel(ctx)
 	if !ok {
 		b.account(proto.LoggedOut, "")
 		return
@@ -252,12 +314,14 @@ func describe(err error) *proto.Error {
 }
 
 // keepTrying resumes a session, and keeps trying while Instagram can't be
-// reached; it gives up on anything else (the session's over, a checkpoint).
+// reached, and a few times when its page names nobody; it gives up on
+// anything else (the session's over, a checkpoint).
 func (b *Instagram) keepTrying(c *mcookies.Cookies, epoch int) {
-	delay := retryFirst
+	delay := b.retry
+	viewerless := 0
 	for {
 		b.mu.Lock()
-		base := b.base
+		base, login := b.base, b.login
 		b.mu.Unlock()
 		conn, err := b.open(base, c, epoch)
 		if err == nil {
@@ -269,6 +333,10 @@ func (b *Instagram) keepTrying(c *mcookies.Cookies, epoch int) {
 		}
 		hlog.Warn("instagram: connecting failed", hlog.Kind(err))
 		pe := describe(err)
+		if errors.Is(err, instameow.ErrInboxMissingViewer) && viewerless < viewerlessTries {
+			viewerless++
+			pe = errUnreachable
+		}
 		b.mu.Lock()
 		if b.epoch != epoch {
 			b.mu.Unlock()
@@ -284,6 +352,7 @@ func (b *Instagram) keepTrying(c *mcookies.Cookies, epoch int) {
 			if pe.Code == proto.BadCookies {
 				pe = errSessionEnded
 			}
+			b.endLogin()
 			b.account(proto.Errored, pe.Message)
 			b.mu.Unlock()
 			return
@@ -291,7 +360,7 @@ func (b *Instagram) keepTrying(c *mcookies.Cookies, epoch int) {
 		b.account(proto.Errored, "Can't reach Instagram right now; tuimeta-helper keeps trying.")
 		b.mu.Unlock()
 		select {
-		case <-base.Done():
+		case <-login.Done():
 			return
 		case <-time.After(delay):
 		}
@@ -307,12 +376,20 @@ func (b *Instagram) stale(epoch int) bool {
 
 // open makes a client, loads the inbox and connects the socket, returning
 // once Instagram has subscribed it. The connection becomes the current one
-// as soon as the inbox is in, so the socket's first updates find it.
+// as soon as the inbox is in, so the socket's first updates find it. It's
+// called off once a login or logout since (epoch) has made the cookies
+// stale: nothing is asked for with them, least of all as the browser
+// another login named.
 func (b *Instagram) open(ctx context.Context, c *mcookies.Cookies, epoch int) (*connection, error) {
 	b.mu.Lock()
-	base, as := b.base, b.as
+	base, as, login, stale := b.base, b.as, b.login, b.epoch != epoch
 	b.mu.Unlock()
-	conn := &connection{cookies: c, as: as, connected: make(chan struct{}), failed: make(chan error, 1), ready: make(chan struct{})}
+	if stale {
+		return nil, context.Canceled
+	}
+	conn := &connection{cookies: c, as: as, login: login, connected: make(chan struct{}), failed: make(chan error, 1), ready: make(chan struct{})}
+	ctx, done := conn.bound(ctx)
+	defer done()
 	conn.ctx, conn.cancel = context.WithCancel(withQuietLog(base))
 	conn.cli = b.dial(c, as, func(_ context.Context, evt slidetypes.ClientEvent) error {
 		return b.handle(conn, evt)
@@ -493,8 +570,7 @@ func (b *Instagram) LoginCookies(ctx context.Context, set cookies.Set, as browse
 		return errBadCookies
 	}
 	b.mu.Lock()
-	b.epoch++
-	epoch := b.epoch
+	epoch := b.newLogin()
 	old := b.conn
 	b.conn = nil
 	b.reset()
@@ -529,7 +605,7 @@ func (b *Instagram) LoginCookies(ctx context.Context, set cookies.Set, as browse
 // activity); README says so.
 func (b *Instagram) Logout(ctx context.Context) error {
 	b.mu.Lock()
-	b.epoch++
+	b.newLogin()
 	old := b.conn
 	b.conn = nil
 	b.reset()
@@ -556,7 +632,7 @@ func (b *Instagram) Close() {
 			hlog.Warn("instagram: can't save the session", hlog.Kind(err))
 		}
 	}
-	b.epoch++
+	b.newLogin()
 	b.conn = nil
 	b.mu.Unlock()
 	if conn == nil {
@@ -723,6 +799,7 @@ func (b *Instagram) fail(conn *connection, pe *proto.Error) {
 		return
 	}
 	b.conn = nil
+	b.endLogin()
 	b.account(proto.Errored, pe.Message)
 	b.mu.Unlock()
 	b.disconnect(conn, 0)

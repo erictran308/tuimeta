@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -50,6 +51,25 @@ type chat struct {
 	// one did: a page of the backup landing above it comes as late messages
 	// (applyBackupPage), anything below in the answers asked for.
 	given int64
+	// sure is how far (ms) Messenger has given the chat's messages whole, 0
+	// before it did; drops are how far they were known each time the
+	// connection dropped since, and holes are where some may be missing,
+	// both oldest first (missed.go).
+	sure  int64
+	drops []int64
+	holes []*hole
+	// paging holds the turn of the one page of its history on its way
+	// (pageTurn), which asking is, and waiting is how many requests of each
+	// rank wait for the next; strays is how many that were given up on may
+	// still be answered (at most maxStrays); late are the last file messages asked
+	// for again that hadn't come when they were given up on, and
+	// refreshFailed is when one last didn't come (refreshURL).
+	paging        chan struct{}
+	asking        *asking
+	waiting       [ranks]int
+	strays        int
+	late          []string
+	refreshFailed time.Time
 
 	name      string // a group's own name
 	picture   string // a group's picture URL
@@ -174,7 +194,7 @@ func newChat(key int64) *chat {
 	return &chat{
 		key: key, kind: proto.DM, other: key, serverSaid: -1, fbHistory: true,
 		log: history.New(), msgs: map[string]*message{}, theirRead: map[int64]int64{}, nicknames: map[int64]string{},
-		waIDs: map[string][]string{},
+		waIDs: map[string][]string{}, paging: make(chan struct{}, 1),
 	}
 }
 

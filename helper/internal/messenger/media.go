@@ -3,6 +3,7 @@
 package messenger
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,7 +19,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waMediaTransport"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
-	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
+
 	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
 
 	"github.com/erictran308/tuimeta/helper/internal/browser"
@@ -73,6 +74,49 @@ func waLimit(kind proto.MediaKind, mime string) int64 {
 
 // errTooBigHere is a file over its kind's limit.
 var errTooBigHere = proto.Err(proto.Unsupported, "That file is too big for tuimeta to download; open it in Messenger's app.")
+
+// waFailure says why an encrypted attachment didn't download, for
+// helper.log, in fixed words and numbers only (its address and keys never
+// are): what was wrong, the status the server answered with, what kind of
+// attachment it is, whether it was encrypted at all (a file whose encrypted
+// hash is its own hash wasn't), and whether its path has the query
+// whatsmeow adds its own parameters to.
+func waFailure(src *waSource, err error) []hlog.Attr {
+	why, status := "other", 0
+	var refused whatsmeow.DownloadHTTPError
+	switch {
+	case errors.As(err, &refused):
+		why = "refused"
+		if refused.Response != nil {
+			status = refused.StatusCode
+		}
+	case errors.Is(err, whatsmeow.ErrInvalidMediaHMAC):
+		why = "hmac"
+	case errors.Is(err, whatsmeow.ErrInvalidMediaEncSHA256):
+		why = "encrypted_hash"
+	case errors.Is(err, whatsmeow.ErrInvalidMediaSHA256):
+		why = "hash"
+	case errors.Is(err, whatsmeow.ErrTooShortFile):
+		why = "short"
+	case errors.Is(err, errTooBig):
+		why = "too_big"
+	}
+	yes := func(b bool) int64 {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	enc := src.Integral.GetFileEncSHA256()
+	return []hlog.Attr{
+		hlog.Kind(err),
+		hlog.Str("why", why),
+		hlog.Int("status", int64(status)),
+		hlog.Str("kind", string(src.Kind)),
+		hlog.Int("plain", yes(len(enc) == 0 || bytes.Equal(enc, src.Integral.GetFileSHA256()))),
+		hlog.Int("query", yes(strings.Contains(src.Integral.GetDirectPath(), "?"))),
+	}
+}
 
 // inlineSource is a file already here: a thumbnail that came in a message,
 // or a file you sent.
@@ -152,7 +196,7 @@ func (m *Messenger) Fetch(ctx context.Context, ref ids.FileRef, w io.Writer) err
 			if err == nil {
 				return nil
 			}
-			hlog.Info("messenger: encrypted download failed", hlog.Kind(err))
+			hlog.Info("messenger: encrypted download failed", waFailure(src, err)...)
 			if errors.Is(err, errTooBig) {
 				return errTooBigHere
 			}
@@ -164,13 +208,13 @@ func (m *Messenger) Fetch(ctx context.Context, ref ids.FileRef, w io.Writer) err
 		m.mu.Unlock()
 		u := src.URL
 		if src.Expires > 0 && m.now().UnixMilli() > src.Expires-5*60*1000 && src.MessageID != "" {
-			if fresh := m.refreshURL(ctx, ref); fresh != "" {
+			if fresh := m.refreshURL(ctx, ref, u); fresh != "" {
 				u = fresh
 			}
 		}
 		err := fetchURL(ctx, as, u, src.Mime, w)
 		if errors.Is(err, errForbidden) && src.MessageID != "" {
-			if fresh := m.refreshURL(ctx, ref); fresh != "" && fresh != u {
+			if fresh := m.refreshURL(ctx, ref, u); fresh != "" {
 				err = fetchURL(ctx, as, fresh, src.Mime, w)
 			}
 		}
@@ -188,28 +232,84 @@ func (m *Messenger) Fetch(ctx context.Context, ref ids.FileRef, w io.Writer) err
 
 // refreshURL asks Messenger for the message an attachment is in again,
 // which brings fresh URLs; the files it holds are registered anew with them.
-func (m *Messenger) refreshURL(ctx context.Context, ref ids.FileRef) string {
-	src := ref.Source.(*fbSource)
-	meta, err := m.connected()
-	if err != nil {
-		return ""
-	}
-	ts, _ := methods.ParseMessageID(src.MessageID)
-	tbl, err := meta.ExecuteTasks(ctx, &socket.FetchMessagesTask{
-		ThreadKey: src.Thread, ReferenceTimestampMs: ts + 1, ReferenceMessageId: src.MessageID,
-		SyncGroup: 1, Cursor: meta.Cursor(1),
-	})
-	if err != nil {
-		hlog.Info("messenger: refreshing a file's address failed", hlog.Kind(err))
-		return ""
-	}
-	m.applyAnswer(tbl)
-	if now, ok := m.d.Files.Get(ref.ID); ok {
-		if s, ok := now.Source.(*fbSource); ok {
-			return s.URL
+// It returns the attachment's if it's another than old, else "". One page
+// often has several files' messages, so whoever waited for another's page
+// looks at what it brought before asking; and once one didn't come, the
+// others don't each wait as long, keeping the download workers waiting too.
+// Scrolling goes first: it's asked for again after, refreshTries times in
+// all.
+func (m *Messenger) refreshURL(ctx context.Context, ref ids.FileRef, old string) string {
+	for range refreshTries {
+		if u, err := m.askURL(ctx, ref, old); err != errGaveWay {
+			return u
 		}
 	}
 	return ""
+}
+
+const refreshTries = 3
+
+// askURL is refreshURL's one try: errGaveWay if it gave way to scrolling,
+// any other trouble being said in the log.
+func (m *Messenger) askURL(ctx context.Context, ref ids.FileRef, old string) (string, error) {
+	src := ref.Source.(*fbSource)
+	if _, err := m.connected(); err != nil {
+		return "", nil
+	}
+	var c *chat
+	var key int64
+	m.locked(func() {
+		if c = m.lookupChat(src.Thread); c != nil {
+			key = c.key
+		}
+	})
+	if c == nil {
+		return "", nil // deleted or left since
+	}
+	done, err := m.pageTurn(ctx, key, forFile) // it's a page of the chat's history too
+	if err != nil {
+		return "", nil
+	}
+	defer done()
+	fresh := func() string {
+		if now, ok := m.d.Files.Get(ref.ID); ok {
+			if s, ok := now.Source.(*fbSource); ok && s.URL != old {
+				return s.URL
+			}
+		}
+		return ""
+	}
+	if u := fresh(); u != "" {
+		return u, nil
+	}
+	var failed bool
+	m.locked(func() { failed = m.now().Sub(c.refreshFailed) < HistoryWait })
+	if failed {
+		return "", nil
+	}
+	ts, _ := methods.ParseMessageID(src.MessageID)
+	for again := true; again; {
+		a := &asking{rank: forFile, netID: src.MessageID, ms: ts + 1, with: true}
+		err := m.fetchBefore(ctx, key, src.Thread, a)
+		if err == errGaveWay {
+			return "", err
+		}
+		if err != nil {
+			hlog.Info("messenger: refreshing a file's address failed", hlog.Kind(err))
+			if ctx.Err() == nil && err != errDropped { // nor a download called off
+				m.locked(func() { c.refreshFailed = m.now() })
+			}
+			return "", nil
+		}
+		// A page without the message may be the late answer to one given up
+		// on, as in fetchOlder; else the message is gone from Messenger.
+		m.locked(func() {
+			if again = !a.found && c.strays > 0; again {
+				c.strays--
+			}
+		})
+	}
+	return fresh(), nil
 }
 
 // downloadCapped has get write an encrypted attachment into a temporary file

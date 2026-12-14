@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/rs/zerolog"
 	zlog "github.com/rs/zerolog/log"
+	"go.mau.fi/mautrix-meta/pkg/instameow"
 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
 	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
@@ -163,6 +164,85 @@ func TestASavedSessionResumesAtStart(t *testing.T) {
 	}
 	if h2.api.cookies.Get("sessionid") != "s3ss10n" {
 		t.Errorf("resumed with %v", h2.api.cookies.GetAll())
+	}
+}
+
+func TestAPageThatNamesNobodyDoesntEndASavedSessionAtOnce(t *testing.T) {
+	h := newHarness(t)
+	h.login(mailbox(t, "", false))
+	dir := h.dir
+	h.b.Close()
+	viewerless := fmt.Errorf("failed to load inbox: %w", instameow.ErrInboxMissingViewer)
+
+	// Once, then as it should be.
+	h2 := newHarnessIn(t, dir)
+	h2.b.retry = time.Millisecond
+	h2.api.authenticated = false
+	h2.api.loads = func(n int) error {
+		if n == 1 {
+			return viewerless
+		}
+		return nil
+	}
+	h2.b.Start(t.Context())
+	waitFor(t, "ready", func() bool { return len(h2.rec.events("account")) >= 3 })
+	if got := strings.Join(accountStates(h2.rec), ","); !strings.HasPrefix(got, "connecting,error: Can't reach Instagram right now") || !strings.HasSuffix(got, ",ready") {
+		t.Errorf("account states = %v", got)
+	}
+	h2.b.Close()
+
+	// Every time: the session's over, and it stops asking.
+	h3 := newHarnessIn(t, dir)
+	h3.b.retry = time.Millisecond
+	h3.api.authenticated = false
+	h3.api.loads = func(int) error { return viewerless }
+	h3.b.Start(t.Context())
+	waitFor(t, "the end", func() bool {
+		return strings.Contains(strings.Join(accountStates(h3.rec), ","), errSessionEnded.Message)
+	})
+	if n := h3.api.count("LoadIndex"); n != viewerlessTries+1 {
+		t.Errorf("%d tries", n)
+	}
+
+	// A fresh login is told at once.
+	h4 := newHarness(t)
+	h4.api.authenticated = false
+	h4.api.loads = func(int) error { return viewerless }
+	set, _ := cookies.Parse(proto.Instagram, cookieText)
+	if err := h4.b.LoginCookies(t.Context(), set, browser.Default()); !errors.Is(err, errBadCookies) || h4.api.count("LoadIndex") != 1 {
+		t.Errorf("login: %v after %d tries", err, h4.api.count("LoadIndex"))
+	}
+}
+
+func TestALogoutEndsTheTriesOfASavedSession(t *testing.T) {
+	h := newHarness(t)
+	h.login(mailbox(t, "", false))
+	dir := h.dir
+	h.b.Close()
+
+	h = newHarnessIn(t, dir)
+	h.b.retry = 50 * time.Millisecond
+	h.api.loads = func(int) error { return fmt.Errorf("failed to load inbox: %w", instameow.ErrInboxMissingViewer) }
+	h.b.Start(t.Context())
+	waitFor(t, "the first try", func() bool {
+		return strings.Contains(strings.Join(accountStates(h.rec), ","), "Can't reach Instagram right now")
+	})
+	if err := h.b.Logout(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	n := h.api.count("LoadIndex")
+	time.Sleep(200 * time.Millisecond)
+	if now := h.api.count("LoadIndex"); now != n {
+		t.Errorf("%d more tries after the logout", now-n)
+	}
+
+	// One that was just about to is as stale.
+	set, _ := cookies.Parse(proto.Instagram, cookieText)
+	if _, err := h.b.open(t.Context(), libCookies(set.Values()), h.b.epoch-1); !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
+	}
+	if now := h.api.count("LoadIndex"); now != n {
+		t.Error("asked with an old login's cookies")
 	}
 }
 

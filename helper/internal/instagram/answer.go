@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/erictran308/tuimeta/helper/internal/hlog"
+	"github.com/erictran308/tuimeta/helper/internal/proto"
 )
 
 // answerInfo is what came with an answer besides its body: enough to tell,
@@ -257,6 +258,24 @@ func slashed(path string) string { return "/" + strings.Trim(path, "/") + "/" }
 
 // maxTitleSearch is how far into a page its title is looked for.
 const maxTitleSearch = 64 << 10
+
+// pageTrouble is what an HTML page says is wrong with the session, by its
+// title, when Instagram serves it where something else was asked for; nil
+// when it says nothing of that. A login page isn't such a sign by itself:
+// Instagram serves a visitor's pages now and then to a session that's fine
+// (keepTrying), and logging in again for nothing is what it checks.
+func pageTrouble(body []byte) *proto.Error {
+	if bodyShape(body) != "html" {
+		return nil
+	}
+	switch titleClass(body) {
+	case "challenge":
+		return errCheckpoint
+	case "wait":
+		return errRateLimited
+	}
+	return nil
+}
 
 // titleClass is the kind of page an HTML answer is, by its title.
 func titleClass(body []byte) string {
